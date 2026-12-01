@@ -4,22 +4,17 @@ import hashlib
 import json
 import unicodedata
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from .collect import read_result
-from .contract import AI_FIELDS, CONFIG_FIELDS, canonical_url, load_contract, validate_result
+from .collect import package_hashes, read_result
+from .contract import (
+    AI_FIELDS, CONFIG_FIELDS, canonical_domain, canonical_url, load_contract,
+    normalized_legal_name, validate_result,
+)
 
 
 def _normalized(value):
-    value = unicodedata.normalize("NFKC", value or "").casefold()
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
     return "".join(char for char in value if char.isalnum())
-
-
-def _domain(value):
-    value = value or ""
-    host = urlsplit(value if "://" in value else "https://" + value).hostname or ""
-    host = host.casefold().removeprefix("www.")
-    return host
 
 
 def _fields(meta):
@@ -44,19 +39,122 @@ def _write_manifest(path, manifest):
     tmp.replace(path)
 
 
-def _organization_match(api, doctype, doc, name_field, website_field):
-    name = doc.get(name_field)
-    for row in api.get_list(doctype, fields=["name", name_field, website_field],
-                            filters=[[doctype, name_field, "=", name]], limit=100):
-        if _normalized(row.get(name_field)) == _normalized(name):
-            return row
-    target_domain = _domain(doc.get(website_field, ""))
-    if target_domain:
-        rows = api.get_list(doctype, fields=["name", name_field, website_field], limit=1000)
-        for row in rows:
-            if target_domain and _domain(row.get(website_field, "")) == target_domain:
-                return row
-    return None
+def _all_documents(api, doctype, fields):
+    rows, start = [], 0
+    while True:
+        page = api.get_list(doctype, fields=fields, limit=500, start=start)
+        rows.extend(page)
+        if len(page) < 500:
+            return rows
+        start += len(page)
+
+
+def _organization_matches(api, doctype, doc, name_field, website_field):
+    wanted_name = normalized_legal_name(doc.get(name_field))
+    wanted_domain = canonical_domain(doc.get(website_field))
+    if not wanted_name and not wanted_domain:
+        raise ValueError("Candidate has no usable Organization name or website for duplicate detection.")
+    rows = _all_documents(api, doctype, ["name", name_field, website_field])
+    matches = []
+    for row in rows:
+        same_name = bool(wanted_name and normalized_legal_name(row.get(name_field)) == wanted_name)
+        same_domain = bool(wanted_domain and canonical_domain(row.get(website_field)) == wanted_domain)
+        if same_name or same_domain:
+            matches.append(row)
+    return matches
+
+
+def _single_match(matches, label):
+    unique = {row.get("name"): row for row in matches if row.get("name")}
+    if len(unique) > 1:
+        raise ValueError(f"Ambiguous {label} match: {sorted(unique)}. Resolve the CRM records before confirming.")
+    return next(iter(unique.values()), None)
+
+
+def _identity_fields(meta):
+    fields = []
+    autoname = (meta.get("autoname") or "").strip()
+    if autoname.startswith("field:"):
+        fields.append(autoname.split(":", 1)[1])
+    fields.extend(field.get("fieldname") for field in meta.get("fields", [])
+                  if field.get("unique") and field.get("fieldname"))
+    return list(dict.fromkeys(fields))
+
+
+def _target_matches(api, doctype, doc, meta):
+    if doctype == "CRM Organization":
+        return _organization_matches(api, doctype, doc, "organization_name", "website")
+    identity = [field for field in _identity_fields(meta) if doc.get(field) not in (None, "")]
+    if not identity:
+        raise ValueError(f"Cannot safely deduplicate {doctype}: no populated unique/autoname fields are present.")
+    fields = list(dict.fromkeys(["name", *identity]))
+    rows = _all_documents(api, doctype, fields)
+    return [row for row in rows if any(_normalized(row.get(field)) == _normalized(doc.get(field))
+                                       for field in identity)]
+
+
+def _same_rows(expected, actual, fields):
+    if len(expected) != len(actual):
+        return False
+    return all(all(left.get(field) == right.get(field) for field in fields)
+               for left, right in zip(expected, actual))
+
+
+def _association_signature(rows):
+    return sorted((str(row.get("lookup_source") or ""), str(row.get("url") or "")) for row in rows)
+
+
+def _find_existing_assessment(api, doctype, item, document_name, source_rows, references):
+    assessment = item["assessment"]
+    filters = [[doctype, "document_type", "=", assessment["document_type"]],
+               [doctype, "document", "=", document_name],
+               [doctype, "territory", "=", assessment["territory"]],
+               [doctype, "assessment_template", "=", assessment["assessment_template"]]]
+    matches, rows, start = [], [], 0
+    while True:
+        page = api.get_list(doctype, fields=["name"], filters=filters, limit=500, start=start)
+        rows.extend(page)
+        if len(page) < 500:
+            break
+        start += len(page)
+    for row in rows:
+        name = row.get("name")
+        if not name:
+            continue
+        persisted = api.get_doc(doctype, name)
+        if any(persisted.get(field) != value for field, value in (
+            ("document_type", assessment["document_type"]), ("document", document_name),
+            ("territory", assessment["territory"]), ("assessment_template", assessment["assessment_template"]),
+            *references.items(),
+        )):
+            continue
+        actual_questions = persisted.get("assessment_questions") or []
+        expected_questions = assessment["assessment_questions"]
+        if not _same_rows(expected_questions, actual_questions, (*CONFIG_FIELDS, *AI_FIELDS)):
+            continue
+        if _association_signature(persisted.get("lookup_sources", [])) != _association_signature(source_rows):
+            continue
+        matches.append(persisted)
+    unique = {row.get("name"): row for row in matches if row.get("name")}
+    if len(unique) > 1:
+        raise ValueError(f"Ambiguous existing CRM Assessment matches: {sorted(unique)}.")
+    return next(iter(unique.values()), None)
+
+
+def _verify_document(actual, proposal, *, doctype, created, expected_name=None):
+    if not actual or actual.get("name") != expected_name:
+        raise RuntimeError(f"{doctype} read-back identity mismatch.")
+    if created:
+        for field, expected in proposal.items():
+            found = actual.get(field)
+            if field == "website" and canonical_domain(found) == canonical_domain(expected):
+                continue
+            if found != expected:
+                raise RuntimeError(f"{doctype} read-back mismatch for {actual['name']}.{field}.")
+    elif doctype == "CRM Organization":
+        if (normalized_legal_name(actual.get("organization_name")) != normalized_legal_name(proposal.get("organization_name"))
+                and canonical_domain(actual.get("website")) != canonical_domain(proposal.get("website"))):
+            raise RuntimeError(f"Existing CRM Organization {actual['name']} no longer matches the candidate identity.")
 
 
 def _source_match(api, doctype, source):
@@ -86,6 +184,9 @@ def _confirm(package_dir: Path, api, *, apply=False):
     report = _load_json(report_path)
     if report.get("status") != "VALIDATED_AND_STAGED_NOT_IMPORTED":
         raise ValueError("The staged result does not have a valid collect status.")
+    current_package_hashes = package_hashes(package_dir)
+    if report.get("package_artifact_sha256") != current_package_hashes:
+        raise ValueError("Prepared package artifacts changed since collection; collect the result again.")
     assessment = _load_json(package_dir / "crm_assessment.json")
     result = read_result(staged_path)
     contract = load_contract(assessment)
@@ -101,30 +202,60 @@ def _confirm(package_dir: Path, api, *, apply=False):
     if report.get("candidate_count") != validation["candidate_count"]:
         raise ValueError("Staged candidate count does not match the validation report.")
 
-    doctypes = {"organization": "CRM Organization", "assessment": "CRM Assessment",
-                "assessment_questions": "Assessment Questions", "source": "Assessment Lookup Source",
-                "assessment_source_rows": "Assessment Lookup Sources", "territories": "Territories",
-                "assessment_categories": "Assessment Categories"}
+    config = assessment.get("abm_configuration") or {}
+    if (assessment.get("document_type") and config.get("document_type")
+            and assessment["document_type"] != config["document_type"]):
+        raise ValueError("Prepared assessment document_type conflicts with abm_configuration.document_type.")
+    target_doctype = assessment.get("document_type") or config.get("document_type")
+    if not target_doctype:
+        raise ValueError("Prepared assessment does not specify its target DocType.")
+    package_document = assessment.get("document")
+    configured_document = config.get("document")
+    if ("document" in assessment and "document" in config
+            and (package_document or None) != (configured_document or None)):
+        raise ValueError("Prepared assessment document conflicts with abm_configuration.document.")
+    configured_document = package_document or configured_document
+    document_creation_setting = config.get("disable_document_creation")
+    if document_creation_setting is None:
+        document_creation_enabled = bool(contract.get("document_creation_enabled", False))
+    else:
+        document_creation_enabled = not bool(int(document_creation_setting or 0))
+    source_creation_setting = config.get("enable_abm_source_creation")
+    if source_creation_setting is None:
+        source_creation_enabled = bool(contract.get("source_creation_enabled", False))
+    else:
+        source_creation_enabled = bool(int(source_creation_setting or 0))
+
+    doctypes = {"target": target_doctype, "assessment": "CRM Assessment",
+                "assessment_questions": "Assessment Questions"}
+    if source_creation_enabled:
+        doctypes.update({"source": "Assessment Lookup Source", "assessment_source_rows": "Assessment Lookup Sources",
+                         "territories": "Territories", "assessment_categories": "Assessment Categories"})
     live = {key: api.get_doc("DocType", value) for key, value in doctypes.items()}
-    org_fields = _fields(live["organization"])
-    source_fields = _fields(live["source"])
+    target_fields = _fields(live["target"])
     question_fields = _fields(live["assessment_questions"])
-    association_fields = _fields(live["assessment_source_rows"])
     assessment_fields = _fields(live["assessment"])
-    source_meta = _fieldmap(live["source"])
     assessment_meta = _fieldmap(live["assessment"])
-    if live["organization"].get("autoname") != "field:organization_name":
+    if target_doctype == "CRM Organization" and live["target"].get("autoname") != "field:organization_name":
         raise ValueError("CRM Organization autoname metadata no longer matches the configured organization_name mapping.")
-    if source_meta.get("applicable_territories", {}).get("options") != doctypes["territories"] or source_meta.get("applicable_assessment_categories", {}).get("options") != doctypes["assessment_categories"]:
-        raise ValueError("Assessment Lookup Source association tables do not match live child DocType metadata.")
-    if assessment_meta.get("assessment_questions", {}).get("options") != doctypes["assessment_questions"] or assessment_meta.get("lookup_sources", {}).get("options") != doctypes["assessment_source_rows"]:
-        raise ValueError("CRM Assessment child tables do not match live DocType metadata.")
-    if not {"territory"}.issubset(_fields(live["territories"])) or not {"assessment_category"}.issubset(_fields(live["assessment_categories"])):
-        raise ValueError("Assessment Lookup Source child fields do not match live DocType metadata.")
+    if assessment_meta.get("assessment_questions", {}).get("options") != doctypes["assessment_questions"]:
+        raise ValueError("CRM Assessment question table does not match live DocType metadata.")
+    if source_creation_enabled:
+        source_fields = _fields(live["source"])
+        association_fields = _fields(live["assessment_source_rows"])
+        source_meta = _fieldmap(live["source"])
+        if source_meta.get("applicable_territories", {}).get("options") != doctypes["territories"] or source_meta.get("applicable_assessment_categories", {}).get("options") != doctypes["assessment_categories"]:
+            raise ValueError("Assessment Lookup Source association tables do not match live child DocType metadata.")
+        if assessment_meta.get("lookup_sources", {}).get("options") != doctypes["assessment_source_rows"]:
+            raise ValueError("CRM Assessment lookup-source table does not match live DocType metadata.")
+        if not {"territory"}.issubset(_fields(live["territories"])) or not {"assessment_category"}.issubset(_fields(live["assessment_categories"])):
+            raise ValueError("Assessment Lookup Source child fields do not match live DocType metadata.")
+        if not {"lookup_source", "url"}.issubset(association_fields):
+            raise ValueError("Assessment Lookup Sources fields do not match live DocType metadata.")
     for i, item in enumerate(result["assessments"]):
-        unknown = set(item["document"]) - org_fields
+        unknown = set(item["document"]) - target_fields
         if unknown:
-            raise ValueError(f"Candidate {i + 1} has fields absent from writable CRM Organization metadata: {sorted(unknown)}")
+            raise ValueError(f"Candidate {i + 1} has fields absent from writable {target_doctype} metadata: {sorted(unknown)}")
         for qi, question in enumerate(item["assessment"]["assessment_questions"]):
             unknown_question = set(question) - question_fields
             if unknown_question:
@@ -132,50 +263,72 @@ def _confirm(package_dir: Path, api, *, apply=False):
         unknown_assessment = set(item["assessment"]) - assessment_fields
         if unknown_assessment:
             raise ValueError(f"Candidate {i + 1} assessment has fields absent from writable CRM Assessment metadata: {sorted(unknown_assessment)}")
-    source_allowed = source_fields | {"applicable_territories", "applicable_assessment_categories"}
-    for i, src in enumerate(result["assessment_lookup_source"]):
-        if set(src) - source_allowed:
-            raise ValueError(f"Lookup source {i + 1} has fields absent from CRM metadata.")
-        for row in src.get("applicable_territories", []):
-            if set(row) - _fields(live["territories"]):
-                raise ValueError(f"Lookup source {i + 1} territory row does not match live metadata.")
-        for row in src.get("applicable_assessment_categories", []):
-            if set(row) - _fields(live["assessment_categories"]):
-                raise ValueError(f"Lookup source {i + 1} category row does not match live metadata.")
-    if not {"lookup_source", "url"}.issubset(association_fields):
-        raise ValueError("Assessment Lookup Sources fields do not match live DocType metadata.")
+    if source_creation_enabled:
+        source_allowed = source_fields | {"applicable_territories", "applicable_assessment_categories"}
+        for i, src in enumerate(result["assessment_lookup_source"]):
+            if set(src) - source_allowed:
+                raise ValueError(f"Lookup source {i + 1} has fields absent from CRM metadata.")
+            for row in src.get("applicable_territories", []):
+                if set(row) - _fields(live["territories"]):
+                    raise ValueError(f"Lookup source {i + 1} territory row does not match live metadata.")
+            for row in src.get("applicable_assessment_categories", []):
+                if set(row) - _fields(live["assessment_categories"]):
+                    raise ValueError(f"Lookup source {i + 1} category row does not match live metadata.")
 
     manifest_path = collected / "import_manifest.json"
     manifest = _load_json(manifest_path) if manifest_path.exists() else {
         "prepared_assessment": assessment.get("name"), "result_sha256": digest,
+        "package_artifact_sha256": current_package_hashes,
         "status": "pending", "candidates": {}, "lookup_sources": {},
     }
-    if manifest.get("prepared_assessment") != assessment.get("name") or manifest.get("result_sha256") != digest:
+    if (manifest.get("prepared_assessment") != assessment.get("name")
+            or manifest.get("result_sha256") != digest
+            or manifest.get("package_artifact_sha256") != current_package_hashes):
         raise ValueError("Import manifest conflicts with this prepared assessment or staged result.")
     was_completed = manifest.get("status") == "verified"
-
-    name_field, website_field = "organization_name", "website"
     plan = []
-    source_map = {}
-    for i, source in enumerate(result["assessment_lookup_source"]):
-        key = str(i)
-        saved = manifest["lookup_sources"].get(key, {})
-        found = api.get_doc(doctypes["source"], saved["name"]) if saved.get("name") else _source_match(api, doctypes["source"], source)
-        source_map[(source["source_name"], source["url"])] = (found.get("name") if found else None)
-        plan.append({"kind": "lookup_source", "proposal": source["source_name"], "action": "reuse" if found else "create"})
+    if source_creation_enabled:
+        for i, source in enumerate(result["assessment_lookup_source"]):
+            key = str(i)
+            saved = manifest["lookup_sources"].get(key, {})
+            found = api.get_doc(doctypes["source"], saved["name"]) if saved.get("name") else _source_match(api, doctypes["source"], source)
+            plan.append({"kind": "lookup_source", "proposal": source["source_name"], "action": "reuse" if found else "create"})
 
-    org_matches = []
+    if configured_document:
+        configured_record = api.get_doc(target_doctype, configured_document)
+        target_matches = [configured_record for _ in result["assessments"]]
+        if len(target_matches) > 1:
+            raise ValueError("A single configured target document cannot receive multiple candidate assessments in one run.")
+    else:
+        target_meta = live["target"]
+        target_matches = []
+        for i, item in enumerate(result["assessments"]):
+            state = manifest["candidates"].get(str(i), {})
+            if state.get("document"):
+                found = api.get_doc(target_doctype, state["document"])
+            else:
+                found = _single_match(_target_matches(api, target_doctype, item["document"], target_meta),
+                                      f"{target_doctype} for candidate {i + 1}")
+            if not found and not document_creation_enabled:
+                raise ValueError(f"Document creation is disabled and no existing {target_doctype} matches candidate {i + 1}.")
+            target_matches.append(found)
+
+    processed_targets = {}
+    for index, target in enumerate(target_matches):
+        if target:
+            target_name = target.get("name")
+            if target_name in processed_targets:
+                raise ValueError(f"Candidates {processed_targets[target_name] + 1} and {index + 1} resolve to the same {target_doctype} {target_name}; refusing duplicate assessments.")
+            processed_targets[target_name] = index
+
     for i, item in enumerate(result["assessments"]):
         key = str(i)
         saved = manifest["candidates"].get(key, {})
-        doc = item["document"]
-        if saved.get("organization"):
-            org = api.get_doc(doctypes["organization"], saved["organization"])
-        else:
-            org = _organization_match(api, doctypes["organization"], doc, name_field, website_field)
-        org_matches.append(org)
-        plan.append({"kind": "candidate", "organization": doc.get(name_field),
-                     "organization_action": "reuse" if org else "create", "assessment_action": "reuse" if saved.get("assessment") else "create"})
+        target = target_matches[i]
+        plan.append({"kind": "candidate", "target_doctype": target_doctype,
+                     "target": target.get("name") if target else item["document"],
+                     "document_action": "reuse" if target else "create",
+                     "assessment_action": "reconcile_or_create" if not saved.get("assessment") else "reuse"})
     if not apply:
         return {"status": "DRY_RUN_NO_WRITES", "prepared_assessment": assessment.get("name"),
                 "result_sha256": digest, "planned_operations": plan,
@@ -184,13 +337,17 @@ def _confirm(package_dir: Path, api, *, apply=False):
     manifest["status"] = "importing"
     _write_manifest(manifest_path, manifest)
     created_sources = {}
-    for i, source in enumerate(result["assessment_lookup_source"]):
+    for i, source in enumerate(result["assessment_lookup_source"] if source_creation_enabled else []):
         key = str(i)
         saved = manifest["lookup_sources"].setdefault(key, {"status": "pending"})
         existing = api.get_doc(doctypes["source"], saved["name"]) if saved.get("name") else _source_match(api, doctypes["source"], source)
         if existing:
-            created_sources[(source["source_name"], source["url"])] = existing
-            saved.update({"status": "verified", "name": existing["name"]})
+            actual = api.get_doc(doctypes["source"], existing["name"])
+            if canonical_url(actual.get("url")) != canonical_url(source["url"]):
+                raise ValueError(f"Existing lookup source {actual['name']} has a conflicting URL.")
+            created_sources[(source["source_name"], source["url"])] = actual
+            saved.update({"status": "verified", "name": actual["name"]})
+            _write_manifest(manifest_path, manifest)
             continue
         payload = {k: v for k, v in source.items() if k in source_fields}
         payload["doctype"] = doctypes["source"]
@@ -212,41 +369,56 @@ def _confirm(package_dir: Path, api, *, apply=False):
         saved.update({"status": "verified", "name": actual["name"]})
         _write_manifest(manifest_path, manifest)
 
+    refs = {field: assessment.get(field) for field in ("reference_doctype", "reference_document", "prepared_from_template")
+            if assessment.get(field) is not None}
+    created_assessments = set()
+    processed_target_names = {}
     for i, item in enumerate(result["assessments"]):
         key = str(i)
         state = manifest["candidates"].setdefault(key, {"status": "pending"})
         doc = item["document"]
-        org = api.get_doc(doctypes["organization"], state["organization"]) if state.get("organization") else org_matches[i]
-        if not org:
-            org = _organization_match(api, doctypes["organization"], doc, name_field, website_field)
-        if not org:
-            org_payload = {"doctype": doctypes["organization"], **doc}
-            org = api.insert(org_payload)
-        org_name = org.get("name")
-        if not org_name:
-            raise RuntimeError("CRM did not return an Organization document name.")
-        state.update({"status": "organization_created", "organization": org_name})
+        target = api.get_doc(target_doctype, state["document"]) if state.get("document") else target_matches[i]
+        document_created = False
+        if not target:
+            matches = _target_matches(api, target_doctype, doc, live["target"])
+            target = _single_match(matches, f"{target_doctype} for candidate {i + 1}")
+        if not target:
+            if not document_creation_enabled:
+                raise ValueError(f"Document creation is disabled; no existing {target_doctype} matches candidate {i + 1}.")
+            target = api.insert({"doctype": target_doctype, **doc})
+            document_created = True
+        target_name = target.get("name")
+        if not target_name:
+            raise RuntimeError(f"CRM did not return a {target_doctype} document name.")
+        if target_name in processed_target_names:
+            raise ValueError(f"Candidates {processed_target_names[target_name] + 1} and {i + 1} resolve to the same {target_doctype} {target_name}; refusing duplicate assessments.")
+        processed_target_names[target_name] = i
+        state.update({"status": "organization_created" if target_doctype == "CRM Organization" else "document_created",
+                      "document": target_name, "document_type": target_doctype})
         _write_manifest(manifest_path, manifest)
-        org = api.get_doc(doctypes["organization"], org_name)
-        for field, value in doc.items():
-            if org.get(field) != value:
-                raise RuntimeError(f"Organization read-back mismatch for {org_name}.{field}.")
+        target = api.get_doc(target_doctype, target_name)
+        _verify_document(target, doc, doctype=target_doctype, created=document_created, expected_name=target_name)
         assessment_name = state.get("assessment")
-        source_rows = [{"lookup_source": src.get("lookup_source"), "url": src.get("url")}
-                       for src in assessment.get("lookup_sources", []) if src.get("lookup_source")]
-        for source in result["assessment_lookup_source"]:
-            actual = created_sources[(source["source_name"], source["url"])]
-            source_rows.append({"lookup_source": actual["name"], "url": source["url"]})
+        source_rows = []
+        if source_creation_enabled:
+            source_rows = [{"lookup_source": src.get("lookup_source"), "url": src.get("url")}
+                           for src in assessment.get("lookup_sources", []) if src.get("lookup_source")]
+            for source in result["assessment_lookup_source"]:
+                actual = created_sources[(source["source_name"], source["url"])]
+                source_rows.append({"lookup_source": actual["name"], "url": source["url"]})
+        expected_parent = dict(item["assessment"])
+        expected_parent["document"] = target_name
+        if not assessment_name:
+            existing_assessment = _find_existing_assessment(api, doctypes["assessment"], item, target_name, source_rows, refs)
+            if existing_assessment:
+                assessment_name = existing_assessment["name"]
+                state.update({"status": "assessment_created", "assessment": assessment_name})
+                _write_manifest(manifest_path, manifest)
         if assessment_name:
             persisted = api.get_doc(doctypes["assessment"], assessment_name)
         else:
-            rows = item["assessment"]["assessment_questions"]
-            assessment_fields = {f.get("fieldname") for f in live["assessment"].get("fields", []) if f.get("fieldname")}
-            # Prepared CRM contract defines the child configuration and AI fields.
-            payload = {"doctype": doctypes["assessment"], **item["assessment"], "document": org_name}
-            payload["assessment_questions"] = rows
+            payload = {"doctype": doctypes["assessment"], **expected_parent, **refs}
             payload["lookup_sources"] = source_rows
-            # Strip fields the live parent DocType does not expose.
             payload = {k: v for k, v in payload.items() if k == "doctype" or k in assessment_fields}
             persisted = api.insert(payload)
             assessment_name = persisted.get("name")
@@ -255,8 +427,12 @@ def _confirm(package_dir: Path, api, *, apply=False):
             state.update({"status": "assessment_created", "assessment": assessment_name})
             _write_manifest(manifest_path, manifest)
         persisted = api.get_doc(doctypes["assessment"], assessment_name)
-        if persisted.get("document") != org_name or persisted.get("territory") != item["assessment"].get("territory") or persisted.get("assessment_template") != item["assessment"].get("assessment_template"):
-            raise RuntimeError(f"Assessment read-back identity mismatch for {assessment_name}.")
+        if assessment_name in created_assessments:
+            raise ValueError(f"Duplicate CRM Assessment {assessment_name} resolved twice in one run.")
+        created_assessments.add(assessment_name)
+        for field, value in {**{k: v for k, v in expected_parent.items() if k != "assessment_questions"}, **refs}.items():
+            if persisted.get(field) != value:
+                raise RuntimeError(f"Assessment read-back mismatch for {assessment_name}.{field}.")
         actual_qs = persisted.get("assessment_questions") or []
         if len(actual_qs) != len(item["assessment"]["assessment_questions"]):
             raise RuntimeError(f"Assessment read-back question count mismatch for {assessment_name}.")
@@ -264,10 +440,8 @@ def _confirm(package_dir: Path, api, *, apply=False):
             for field in (*CONFIG_FIELDS, *AI_FIELDS):
                 if actual.get(field) != expected.get(field):
                     raise RuntimeError(f"Assessment read-back mismatch for {assessment_name}.{field}.")
-            if any(actual.get(field) for field in ("rating", "confidence", "supporting_evidence", "score", "ai_score", "accept_ai")):
-                raise RuntimeError("CRM Assessment read-back shows CRM-owned or human evaluation fields were populated.")
-        actual_sources = {(row.get("lookup_source"), row.get("url")) for row in persisted.get("lookup_sources", [])}
-        expected_sources = {(row.get("lookup_source"), row.get("url")) for row in source_rows}
+        actual_sources = _association_signature(persisted.get("lookup_sources", []))
+        expected_sources = _association_signature(source_rows)
         if actual_sources != expected_sources:
             raise RuntimeError(f"Assessment lookup-source associations did not read back for {assessment_name}.")
         state.update({"status": "verified", "assessment": assessment_name})

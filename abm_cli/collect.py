@@ -4,6 +4,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .contract import load_contract, validate_result
 
+PACKAGE_ARTIFACTS = ("crm_assessment.json", "organization_exclusion.json", "assessment_categories.json")
+
+
+def package_hashes(package_dir: Path):
+    package_dir = Path(package_dir)
+    expected = set(PACKAGE_ARTIFACTS)
+    present = {path.name for path in package_dir.iterdir() if path.is_file()}
+    if present != expected:
+        raise ValueError(f"Prepared package files changed; expected exactly {sorted(expected)}, found {sorted(present)}.")
+    unexpected_directories = {path.name for path in package_dir.iterdir() if path.is_dir()} - {"collected"}
+    if unexpected_directories:
+        raise ValueError(f"Unexpected prepared package directories: {sorted(unexpected_directories)}.")
+    hashes = {}
+    for filename in PACKAGE_ARTIFACTS:
+        path = package_dir / filename
+        if not path.is_file():
+            raise ValueError(f"Prepared package is missing {filename}.")
+        hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
 def read_result(path: Path):
     if path.suffix.lower() == ".zip":
         with zipfile.ZipFile(path) as z:
@@ -18,8 +38,9 @@ def collect(result_path: Path, package_dir: Path, out_dir: Path):
     out_dir = Path(out_dir)
     staged = out_dir / "validated_result.json"
     report_path = out_dir / "validation_report.json"
-    crm_assessment = json.loads((package_dir / "crm_assessment.json").read_text(encoding="utf-8"))
     try:
+        prepared_package_hashes = package_hashes(package_dir)
+        crm_assessment = json.loads((package_dir / "crm_assessment.json").read_text(encoding="utf-8"))
         result = read_result(result_path)
         contract = load_contract(crm_assessment)
         categories = json.loads((package_dir / "assessment_categories.json").read_text(encoding="utf-8"))
@@ -46,6 +67,7 @@ def collect(result_path: Path, package_dir: Path, out_dir: Path):
         "status": "VALIDATED_AND_STAGED_NOT_IMPORTED",
         "result_sha256": result_hash,
         "prepared_assessment": crm_assessment.get("name"),
+        "package_artifact_sha256": prepared_package_hashes,
         "validated_at": datetime.now(timezone.utc).isoformat(),
         **validation,
         "crm_writeback_performed": False,

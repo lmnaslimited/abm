@@ -8,6 +8,7 @@ from pathlib import Path
 from abm_cli.collect import collect
 from abm_cli.contract import load_contract, validate_result
 from abm_cli.confirm import confirm
+import abm_cli.confirm as confirm_module
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "crm_assessment_00290"
@@ -60,6 +61,19 @@ class ActualResultRegressionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly"):
                 self.assert_invalid(bad, assessment)
 
+    def test_duplicate_candidates_by_legal_name_and_domain_are_rejected(self):
+        assessment, result, _, _ = inputs()
+        bad = copy.deepcopy(result)
+        first_name = bad["assessments"][0]["document"]["organization_name"]
+        bad["assessments"][1]["document"]["organization_name"] = first_name + " S.p.A."
+        bad["assessments"][1]["document"]["website"] = "https://different.example/"
+        with self.assertRaisesRegex(ValueError, "duplicates another candidate"):
+            self.assert_invalid(bad, assessment)
+        bad = copy.deepcopy(result)
+        bad["assessments"][1]["document"]["website"] = bad["assessments"][0]["document"]["website"].replace("https://www.", "http://")
+        with self.assertRaisesRegex(ValueError, "duplicates another candidate"):
+            self.assert_invalid(bad, assessment)
+
     def test_question_omitted_changed_duplicate_and_extra_rejected(self):
         assessment, result, _, _ = inputs()
         bad = copy.deepcopy(result); bad["assessments"][0]["assessment"]["assessment_questions"].pop()
@@ -100,6 +114,10 @@ class ActualResultRegressionTests(unittest.TestCase):
         assessment["abm_configuration"]["qualification_limit"] = 2
         with self.assertRaisesRegex(ValueError, "qualification-eligible"):
             self.assert_invalid(copy.deepcopy(result), assessment)
+        assessment, result, _, _ = inputs()
+        assessment["abm_configuration"]["enable_abm_source_creation"] = 0
+        with self.assertRaisesRegex(ValueError, "disables lookup-source creation"):
+            self.assert_invalid(result, assessment)
 
     def test_mandatory_zero_rule_comes_from_prepared_configuration(self):
         assessment, result, contract, categories = inputs()
@@ -120,12 +138,12 @@ class ActualResultRegressionTests(unittest.TestCase):
 
     def test_confirm_dry_run_uses_live_metadata_and_performs_no_writes(self):
         class ReadOnlyCRM:
-            def __init__(self): self.writes = 0
+            def __init__(self): self.writes = 0; self.org_rows = []
             def get_doc(self, doctype, name):
                 metadata = {
                     "CRM Organization": ["organization_name", "website", "company_description", "no_of_employees", "currency", "annual_revenue"],
                     "Assessment Lookup Source": ["source_name", "url", "disabled", "applicable_territories", "applicable_assessment_categories"],
-                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources"],
+                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "reference_doctype", "reference_document", "prepared_from_template"],
                     "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
                     "Assessment Lookup Sources": ["lookup_source", "url"], "Territories": ["territory"],
                     "Assessment Categories": ["assessment_category"],
@@ -134,14 +152,16 @@ class ActualResultRegressionTests(unittest.TestCase):
                            "assessment_questions":"Assessment Questions", "lookup_sources":"Assessment Lookup Sources"}
                 return {"name": name, "autoname":"field:organization_name" if name == "CRM Organization" else None,
                         "fields": [{"fieldname": f, "fieldtype": "Table" if f in options else "Data", "options":options.get(f)} for f in metadata[name]]}
-            def get_list(self, doctype, **kwargs): return []
+            def get_list(self, doctype, *, fields=None, **kwargs):
+                if doctype != "CRM Organization": return []
+                return [{field: row.get(field) for field in (fields or row.keys())} for row in self.org_rows]
             def insert(self, doc): self.writes += 1; raise AssertionError("dry-run attempted a CRM write")
             def update(self, *args, **kwargs): self.writes += 1; raise AssertionError("dry-run attempted a CRM write")
 
         with tempfile.TemporaryDirectory() as temp:
             run = Path(temp)
             package = run / "package"; package.mkdir()
-            for filename in ("crm_assessment.json", "assessment_categories.json"):
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
                 (package / filename).write_bytes((PACKAGE / filename).read_bytes())
             collect(FIXTURE / "results.json", package, package / "collected")
             api = ReadOnlyCRM()
@@ -150,17 +170,134 @@ class ActualResultRegressionTests(unittest.TestCase):
             self.assertEqual(len(report["planned_operations"]), 6)
             self.assertEqual(api.writes, 0)
 
+    def test_ambiguous_existing_matches_and_disabled_creation_fail_closed(self):
+        class ReadOnlyCRM:
+            def __init__(self): self.writes = 0; self.org_rows = []
+            def get_doc(self, doctype, name):
+                metadata = {
+                    "CRM Organization": ["organization_name", "website", "company_description", "no_of_employees", "currency", "annual_revenue"],
+                    "Assessment Lookup Source": ["source_name", "url", "disabled", "applicable_territories", "applicable_assessment_categories"],
+                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "prepared_from_template"],
+                    "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
+                    "Assessment Lookup Sources": ["lookup_source", "url"], "Territories": ["territory"], "Assessment Categories": ["assessment_category"],
+                }
+                options = {"assessment_questions":"Assessment Questions", "lookup_sources":"Assessment Lookup Sources",
+                           "applicable_territories":"Territories", "applicable_assessment_categories":"Assessment Categories"}
+                return {"name": name, "autoname":"field:organization_name" if name == "CRM Organization" else None,
+                        "fields": [{"fieldname": f, "fieldtype":"Table" if f in options else "Data", "options":options.get(f)} for f in metadata[name]]}
+            def get_list(self, doctype, *, fields=None, **kwargs):
+                if doctype != "CRM Organization": return []
+                return [{field: row.get(field) for field in (fields or row.keys())} for row in self.org_rows]
+            def insert(self, doc): self.writes += 1; raise AssertionError("dry-run attempted a write")
+
+        def prepare_staged(root, *, disable_creation=False):
+            package = root / "package"; package.mkdir()
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
+                (package / filename).write_bytes((PACKAGE / filename).read_bytes())
+            assessment = json.loads((package / "crm_assessment.json").read_text())
+            if disable_creation:
+                assessment["abm_configuration"]["disable_document_creation"] = 1
+                (package / "crm_assessment.json").write_text(json.dumps(assessment))
+            collect(FIXTURE / "results.json", package, package / "collected")
+            return package
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package = prepare_staged(root)
+            result = json.loads((FIXTURE / "results.json").read_text())
+            first = result["assessments"][0]["document"]
+            api = ReadOnlyCRM()
+            api.org_rows = [
+                {"name":"ORG-NAME-MATCH", "organization_name":first["organization_name"] + " Ltd", "website":"https://other.test"},
+                {"name":"ORG-DOMAIN-MATCH", "organization_name":"Unrelated Name", "website":first["website"]},
+            ]
+            with self.assertRaisesRegex(ValueError, "Ambiguous CRM Organization"):
+                confirm(package, api, apply=False)
+            self.assertEqual(api.writes, 0)
+            second = result["assessments"][1]["document"]
+            api.org_rows = [{"name":"ORG-MERGED", "organization_name":first["organization_name"], "website":second["website"]}]
+            with self.assertRaisesRegex(ValueError, "same CRM Organization"):
+                confirm(package, api, apply=False)
+            self.assertEqual(api.writes, 0)
+
+        with tempfile.TemporaryDirectory() as temp:
+            package = prepare_staged(Path(temp), disable_creation=True)
+            with self.assertRaisesRegex(ValueError, "Document creation is disabled"):
+                confirm(package, ReadOnlyCRM(), apply=False)
+
+    def test_confirm_rejects_package_artifact_changes(self):
+        class MustNotCallCRM:
+            def get_doc(self, *args): raise AssertionError("package integrity must be checked before CRM access")
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "package"; package.mkdir()
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
+                (package / filename).write_bytes((PACKAGE / filename).read_bytes())
+            collect(FIXTURE / "results.json", package, package / "collected")
+            with (package / "organization_exclusion.json").open("a") as stream:
+                stream.write(" ")
+            with self.assertRaisesRegex(ValueError, "changed since collection"):
+                confirm(package, MustNotCallCRM(), apply=False)
+
+    def test_existing_document_mode_reuses_target_without_creating_source_or_document(self):
+        class ExistingDocumentCRM:
+            def __init__(self, existing): self.docs = {("CRM Organization", existing["name"]): existing}; self.writes = []
+            def get_doc(self, doctype, name):
+                metadata = {
+                    "CRM Organization": ["organization_name", "website", "company_description", "no_of_employees", "currency", "annual_revenue"],
+                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "prepared_from_template"],
+                    "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
+                }
+                if doctype == "DocType":
+                    options = {"assessment_questions":"Assessment Questions", "lookup_sources":"Assessment Lookup Sources"}
+                    return {"name":name, "autoname":"field:organization_name" if name == "CRM Organization" else None,
+                            "fields":[{"fieldname":f,"fieldtype":"Table" if f in options else "Data","options":options.get(f)} for f in metadata[name]]}
+                return copy.deepcopy(self.docs[(doctype, name)])
+            def get_list(self, doctype, **kwargs): return []
+            def insert(self, doc):
+                self.writes.append(copy.deepcopy(doc))
+                name = "CRM-ASS-EXISTING-MODE"
+                self.docs[(doc["doctype"],name)] = {**copy.deepcopy(doc), "name":name}
+                return {"name":name}
+
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "package"; package.mkdir()
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
+                (package / filename).write_bytes((PACKAGE / filename).read_bytes())
+            assessment = json.loads((package / "crm_assessment.json").read_text())
+            configured_name = "CRM-ORG-EXISTING"
+            assessment["document"] = configured_name
+            assessment["abm_configuration"]["document"] = configured_name
+            assessment["abm_configuration"]["disable_document_creation"] = 1
+            assessment["abm_configuration"]["enable_abm_source_creation"] = 0
+            (package / "crm_assessment.json").write_text(json.dumps(assessment))
+            result = json.loads((FIXTURE / "results.json").read_text())
+            result["assessments"] = result["assessments"][:1]
+            result["assessments"][0]["assessment"]["document"] = configured_name
+            result["assessment_lookup_source"] = []
+            source_result = Path(temp) / "result.json"
+            source_result.write_text(json.dumps(result))
+            collect(source_result, package, package / "collected")
+            candidate = result["assessments"][0]["document"]
+            existing = {"name":configured_name, **candidate}
+            api = ExistingDocumentCRM(existing)
+            report = confirm(package, api, apply=True)
+            self.assertEqual(report["status"], "IMPORTED_AND_READ_BACK_VERIFIED")
+            self.assertEqual(len(api.writes), 1)
+            written = api.writes[0]
+            self.assertEqual(written["document_type"], "CRM Organization")
+            self.assertEqual(written["document"], configured_name)
+            self.assertEqual(written["lookup_sources"], [])
+
     def test_mocked_import_verifies_readback_and_completed_retry_is_idempotent(self):
         class MockCRM:
-            def __init__(self, *, fail_org_readback=False, mismatch_org_readback=False):
+            def __init__(self, *, mismatch_org_readback=False):
                 self.docs = {}; self.writes = 0; self.assessments = 0
-                self.fail_org_readback = fail_org_readback
                 self.mismatch_org_readback = mismatch_org_readback
             def get_doc(self, doctype, name):
                 metadata = {
                     "CRM Organization": ["organization_name", "no_of_employees", "currency", "annual_revenue", "website", "company_description"],
                     "Assessment Lookup Source": ["source_name", "url", "disabled", "applicable_territories", "applicable_assessment_categories"],
-                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources"],
+                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "reference_doctype", "reference_document", "prepared_from_template"],
                     "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
                     "Assessment Lookup Sources": ["lookup_source", "url"], "Territories": ["territory"],
                     "Assessment Categories": ["assessment_category"],
@@ -171,9 +308,6 @@ class ActualResultRegressionTests(unittest.TestCase):
                     return {"name": name, "autoname":"field:organization_name" if name == "CRM Organization" else None,
                             "fields": [{"fieldname": f, "fieldtype": "Table MultiSelect" if f.startswith("applicable_") else ("Table" if f in options else "Data"), "options":options.get(f)} for f in metadata[name]]}
                 record = copy.deepcopy(self.docs[(doctype, name)])
-                if doctype == "CRM Organization" and self.fail_org_readback:
-                    self.fail_org_readback = False
-                    raise RuntimeError("simulated transient read-back failure")
                 if doctype == "CRM Organization" and self.mismatch_org_readback:
                     record["website"] = "https://wrong.example/"
                 return record
@@ -196,12 +330,26 @@ class ActualResultRegressionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp) / "package"; package.mkdir()
-            for filename in ("crm_assessment.json", "assessment_categories.json"):
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
                 (package / filename).write_bytes((PACKAGE / filename).read_bytes())
             collect(FIXTURE / "results.json", package, package / "collected")
-            api = MockCRM(fail_org_readback=True)
-            with self.assertRaisesRegex(RuntimeError, "transient read-back"):
-                confirm(package, api, apply=True)
+            api = MockCRM()
+            original_write = confirm_module._write_manifest
+            interrupted = {"done": False}
+            def lose_manifest_update(path, manifest):
+                if api.assessments and not interrupted["done"] and any(
+                    row.get("assessment")
+                    for row in manifest.get("candidates", {}).values()
+                ):
+                    interrupted["done"] = True
+                    raise OSError("simulated crash after CRM accepted assessment insert")
+                original_write(path, manifest)
+            confirm_module._write_manifest = lose_manifest_update
+            try:
+                with self.assertRaisesRegex(OSError, "accepted assessment insert"):
+                    confirm(package, api, apply=True)
+            finally:
+                confirm_module._write_manifest = original_write
             manifest = json.loads((package / "collected" / "import_manifest.json").read_text())
             self.assertEqual(manifest["status"], "failed")
             report = confirm(package, api, apply=True)
@@ -226,7 +374,7 @@ class ActualResultRegressionTests(unittest.TestCase):
                 fields = {
                     "CRM Organization": ["organization_name", "website", "company_description", "no_of_employees", "currency", "annual_revenue"],
                     "Assessment Lookup Source": ["source_name", "url", "disabled", "applicable_territories", "applicable_assessment_categories"],
-                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources"],
+                    "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "reference_doctype", "reference_document", "prepared_from_template"],
                     "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
                     "Assessment Lookup Sources": ["lookup_source", "url"], "Territories": ["territory"],
                     "Assessment Categories": ["assessment_category"],
@@ -248,7 +396,7 @@ class ActualResultRegressionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp) / "package"; package.mkdir()
-            for filename in ("crm_assessment.json", "assessment_categories.json"):
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
                 (package / filename).write_bytes((PACKAGE / filename).read_bytes())
             collect(FIXTURE / "results.json", package, package / "collected")
             with self.assertRaisesRegex(RuntimeError, "Organization read-back mismatch"):

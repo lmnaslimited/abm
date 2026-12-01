@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
@@ -12,7 +13,6 @@ CONFIG_FIELDS = (
     "additional_lookup_sources", "ai_prompt_instructions",
 )
 AI_FIELDS = ("ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence")
-QUESTION_FIELDS = set(CONFIG_FIELDS + AI_FIELDS)
 EVIDENCE_LABELS = (
     "Assessment question", "Finding", "Evidence classification", "AI confidence",
     "AI rating", "Weighted score", "Sources",
@@ -31,6 +31,38 @@ def canonical_url(value):
         host = f"{host}:{port}"
     path = parts.path.rstrip("/") or "/"
     return urlunsplit((parts.scheme.casefold(), host, path, parts.query, ""))
+
+
+_LEGAL_SUFFIXES = {
+    "inc", "incorporated", "corp", "corporation", "co", "company", "ltd", "limited",
+    "liability", "llc", "llp", "plc", "gmbh", "ag", "srl", "spa", "sa", "sas", "sarl", "sasu",
+    "bv", "bvba", "nv", "oy", "oyj", "ab", "as", "aps", "ead", "ood", "sro", "spol", "kft", "kg", "se", "pte", "pty",
+}
+
+
+def normalized_legal_name(value):
+    words = re.findall(r"[\w]+", str(value or "").casefold(), flags=re.UNICODE)
+    compound_suffixes = (("c", "o", "r", "p"), ("i", "n", "c"), ("l", "l", "c"),
+                         ("l", "l", "p"), ("p", "l", "c"), ("l", "t", "d"),
+                         ("g", "m", "b", "h"), ("s", "p", "a"), ("s", "r", "l"),
+                         ("s", "a", "s"), ("s", "a", "s", "u"), ("s", "a"),
+                         ("s", "r", "o"), ("s", "p", "o", "l"), ("b", "v"))
+    while words:
+        if words[-1] in _LEGAL_SUFFIXES:
+            words.pop()
+            continue
+        suffix = next((s for s in compound_suffixes if tuple(words[-len(s):]) == s), None)
+        if suffix:
+            del words[-len(suffix):]
+            continue
+        break
+    return "".join(words)
+
+
+def canonical_domain(value):
+    raw = str(value or "").strip()
+    host = (urlsplit(raw if "://" in raw else "https://" + raw).hostname or "").casefold()
+    return host.removeprefix("www.")
 
 
 def load_contract(crm_assessment: dict):
@@ -203,20 +235,18 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
         raise ValueError("Missing required top-level keys or unsupported top-level fields; result must contain exactly assessments and assessment_lookup_source.")
     if not isinstance(result["assessments"], list) or not isinstance(result["assessment_lookup_source"], list):
         raise ValueError("assessments and assessment_lookup_source must be arrays.")
+    if crm_assessment is None:
+        raise ValueError("Prepared CRM assessment is required for validation.")
     parent_fields = _fieldnames(output["assessments"]["items"]["properties"]["assessment"])
     parent_required = _required(output["assessments"]["items"]["properties"]["assessment"])
     qschema = next(f["child_schema"] for f in output["assessments"]["items"]["properties"]["assessment"]["fields"] if f.get("fieldname") == "assessment_questions")
     qfields, qrequired = _fieldnames(qschema), _required(qschema)
     doc_schema = output["assessments"]["items"]["properties"]["document"]
+    document_schema_type = doc_schema.get("doctype") or crm_assessment.get("document_type") or "document"
     docfields, docrequired = _fieldnames(doc_schema), _required(doc_schema)
-    if crm_assessment is None:
-        raise ValueError("Prepared CRM assessment is required for validation.")
     prepared_questions = crm_assessment.get("assessment_questions") or []
     prepared_values = {k: crm_assessment.get(k) for k in parent_fields if k != "assessment_questions"}
     allowed_doc_fields = set(organization_fields) if organization_fields is not None else docfields
-    allowed_categories = set(category_values) if category_values is not None else {
-        c.get("category_name") for c in []
-    }
     valid_territories = set(territory_values) if territory_values is not None else {
         crm_assessment.get("territory")
     } - {None, ""}
@@ -224,6 +254,11 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     threshold = float((crm_assessment.get("abm_configuration") or {}).get("qualification_threshold") or 0)
     conf = crm_assessment.get("abm_configuration") or {}
     mandatory_zero_disqualifies = bool(int(conf.get("set_0_score_on_unqualified_mandatory_question") or 0))
+    document_type = crm_assessment.get("document_type") or conf.get("document_type")
+    source_setting = conf.get("enable_abm_source_creation")
+    source_creation_enabled = (bool(int(source_setting or 0)) if source_setting is not None
+                               else bool(contract.get("source_creation_enabled", False)))
+    candidate_identities = []
 
     for ci, item in enumerate(result["assessments"]):
         path = f"assessments[{ci}]"
@@ -235,12 +270,22 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
         for k, expected in prepared_values.items():
             if not _same(a.get(k), expected):
                 raise ValueError(f"{path}.assessment.{k} must match the prepared assessment.")
-        if a.get("document_type") == "CRM Organization" and a.get("document") not in (None, ""):
+        if (a.get("document_type") == "CRM Organization"
+                and prepared_values.get("document") in (None, "")
+                and a.get("document") not in (None, "")):
             raise ValueError(f"{path}.assessment.document must be empty for a proposed Organization.")
         if not isinstance(doc, dict):
             raise ValueError(f"{path}.document must be an object.")
+        if document_type == "CRM Organization":
+            candidate_name = normalized_legal_name(doc.get("organization_name"))
+            candidate_domain = canonical_domain(doc.get("website"))
+            if candidate_name or candidate_domain:
+                for prior_name, prior_domain in candidate_identities:
+                    if (candidate_name and candidate_name == prior_name) or (candidate_domain and candidate_domain == prior_domain):
+                        raise ValueError(f"{path} duplicates another candidate by normalized organization name or website domain.")
+                candidate_identities.append((candidate_name, candidate_domain))
         if not docrequired.issubset(doc) or set(doc) - allowed_doc_fields:
-            raise ValueError(f"{path}.document has missing or non-writable Organization fields.")
+            raise ValueError(f"{path}.document has missing or non-writable {document_schema_type} fields.")
         if any(k in doc for k in ("name", "doctype", "owner", "creation", "modified")):
             raise ValueError(f"{path}.document must not include Frappe identifiers or system fields.")
         if not isinstance(a["assessment_questions"], list) or len(a["assessment_questions"]) != len(prepared_questions):
@@ -269,6 +314,8 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     categories = set(category_values) if category_values is not None else None
     territories = valid_territories
     seen_urls = set()
+    if result["assessment_lookup_source"] and not source_creation_enabled:
+        raise ValueError("CRM configuration disables lookup-source creation; assessment_lookup_source must be empty.")
     for i, src in enumerate(result["assessment_lookup_source"]):
         path = f"assessment_lookup_source[{i}]"
         if not isinstance(src, dict) or set(src) - source_fields or not source_required.issubset(src):

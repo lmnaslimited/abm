@@ -26,6 +26,7 @@ class CollectContractTests(unittest.TestCase):
             root = Path(tmp); package = root/'package'; package.mkdir()
             (package/'crm_assessment.json').write_text(json.dumps({'result_contract':contract_text}))
             (package/'assessment_categories.json').write_text(json.dumps({'categories':[]}))
+            (package/'organization_exclusion.json').write_text(json.dumps({'organizations':[]}))
             result = root/'result.json'; result.write_text(json.dumps({'assessments':[]}))
             out = root/'collected'
             with self.assertRaisesRegex(ValueError, 'result_contract'):
