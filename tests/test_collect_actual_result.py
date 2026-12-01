@@ -238,6 +238,32 @@ class ActualResultRegressionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed since collection"):
                 confirm(package, MustNotCallCRM(), apply=False)
 
+    def test_confirm_preflights_duplicate_candidates_before_crm_access(self):
+        class MustNotCallCRM:
+            writes = 0
+            def get_doc(self, *args): raise AssertionError("duplicate preflight must run before CRM access")
+            def insert(self, *args): self.writes += 1; raise AssertionError("duplicate preflight must run before writes")
+
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "package"; package.mkdir()
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
+                (package / filename).write_bytes((PACKAGE / filename).read_bytes())
+            collect(FIXTURE / "results.json", package, package / "collected")
+            staged = package / "collected" / "validated_result.json"
+            result = json.loads(staged.read_text())
+            result["assessments"][1]["document"]["organization_name"] = (
+                result["assessments"][0]["document"]["organization_name"] + " Ltd."
+            )
+            staged.write_text(json.dumps(result))
+            report_path = package / "collected" / "validation_report.json"
+            report = json.loads(report_path.read_text())
+            report["result_sha256"] = hashlib.sha256(staged.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report))
+            api = MustNotCallCRM()
+            with self.assertRaisesRegex(ValueError, "duplicates another candidate"):
+                confirm(package, api, apply=True)
+            self.assertEqual(api.writes, 0)
+
     def test_existing_document_mode_reuses_target_without_creating_source_or_document(self):
         class ExistingDocumentCRM:
             def __init__(self, existing): self.docs = {("CRM Organization", existing["name"]): existing}; self.writes = []
@@ -246,6 +272,7 @@ class ActualResultRegressionTests(unittest.TestCase):
                     "CRM Organization": ["organization_name", "website", "company_description", "no_of_employees", "currency", "annual_revenue"],
                     "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "prepared_from_template"],
                     "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
+                    "Assessment Lookup Sources": ["lookup_source", "url"],
                 }
                 if doctype == "DocType":
                     options = {"assessment_questions":"Assessment Questions", "lookup_sources":"Assessment Lookup Sources"}
@@ -269,6 +296,10 @@ class ActualResultRegressionTests(unittest.TestCase):
             assessment["abm_configuration"]["document"] = configured_name
             assessment["abm_configuration"]["disable_document_creation"] = 1
             assessment["abm_configuration"]["enable_abm_source_creation"] = 0
+            supplied_associations = [
+                {"lookup_source": row["lookup_source"], "url": row.get("url")}
+                for row in assessment.get("lookup_sources", []) if row.get("lookup_source")
+            ]
             (package / "crm_assessment.json").write_text(json.dumps(assessment))
             result = json.loads((FIXTURE / "results.json").read_text())
             result["assessments"] = result["assessments"][:1]
@@ -286,7 +317,72 @@ class ActualResultRegressionTests(unittest.TestCase):
             written = api.writes[0]
             self.assertEqual(written["document_type"], "CRM Organization")
             self.assertEqual(written["document"], configured_name)
-            self.assertEqual(written["lookup_sources"], [])
+            self.assertEqual(written["lookup_sources"], supplied_associations)
+
+    def test_existing_lead_and_product_modes_preserve_target_relationships(self):
+        class ModeCRM:
+            def __init__(self, doctype, identity_field, target_name):
+                self.target = {"name": target_name, identity_field: "Mode Candidate"}
+                self.doctype, self.identity_field = doctype, identity_field
+                self.docs = {(doctype, target_name): self.target}
+                self.writes = []
+            def get_doc(self, doctype, name):
+                if doctype == "DocType":
+                    if name in {"CRM Lead", "CRM Product"}:
+                        fields = [{"fieldname": self.identity_field, "fieldtype": "Data", "unique": 1}]
+                        return {"name":name, "autoname":f"field:{self.identity_field}", "fields":fields}
+                    fieldsets = {
+                        "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "reference_doctype", "reference_document", "prepared_from_template"],
+                        "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
+                        "Assessment Lookup Sources": ["lookup_source", "url"],
+                    }
+                    options = {"assessment_questions":"Assessment Questions", "lookup_sources":"Assessment Lookup Sources"}
+                    return {"name":name, "fields":[{"fieldname":f,"fieldtype":"Table" if f in options else "Data","options":options.get(f)} for f in fieldsets[name]]}
+                return copy.deepcopy(self.docs[(doctype, name)])
+            def get_list(self, doctype, **kwargs): return []
+            def insert(self, doc):
+                self.writes.append(copy.deepcopy(doc))
+                name = "CRM-ASS-MODE"
+                saved = {k:copy.deepcopy(v) for k,v in doc.items() if k != "doctype"}
+                saved["name"] = name
+                self.docs[(doc["doctype"],name)] = saved
+                return {"name":name}
+
+        for target_doctype, identity_field, target_name in (
+            ("CRM Lead", "lead_name", "LEAD-MODE"),
+            ("CRM Product", "item_code", "PRODUCT-MODE"),
+        ):
+            with self.subTest(target_doctype=target_doctype), tempfile.TemporaryDirectory() as temp:
+                package = Path(temp) / "package"; package.mkdir()
+                for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
+                    (package / filename).write_bytes((PACKAGE / filename).read_bytes())
+                assessment = json.loads((package / "crm_assessment.json").read_text())
+                assessment["document_type"] = target_doctype
+                assessment["document"] = target_name
+                assessment["abm_configuration"].update({"document_type":target_doctype, "document":target_name,
+                                                         "disable_document_creation":1, "enable_abm_source_creation":0})
+                contract = json.loads(assessment["result_contract"])
+                document_schema = contract["assessments"]["items"]["properties"]["document"]
+                document_schema.update({"doctype":target_doctype, "fields":[{"fieldname":identity_field,"required":True}],
+                                        "required":[identity_field]})
+                assessment["result_contract"] = json.dumps(contract)
+                (package / "crm_assessment.json").write_text(json.dumps(assessment))
+                result = json.loads((FIXTURE / "results.json").read_text())
+                result["assessments"] = result["assessments"][:1]
+                item = result["assessments"][0]
+                item["document"] = {identity_field:"Mode Candidate"}
+                item["assessment"]["document_type"] = target_doctype
+                item["assessment"]["document"] = target_name
+                result["assessment_lookup_source"] = []
+                result_path = Path(temp) / "result.json"; result_path.write_text(json.dumps(result))
+                collect(result_path, package, package / "collected")
+                api = ModeCRM(target_doctype, identity_field, target_name)
+                report = confirm(package, api, apply=True)
+                self.assertEqual(report["status"], "IMPORTED_AND_READ_BACK_VERIFIED")
+                written = next(doc for doc in api.writes if doc["doctype"] == "CRM Assessment")
+                self.assertEqual(written["document_type"], target_doctype)
+                self.assertEqual(written["document"], target_name)
+                self.assertEqual(api.docs[("CRM Assessment", "CRM-ASS-MODE")]["document_type"], target_doctype)
 
     def test_mocked_import_verifies_readback_and_completed_retry_is_idempotent(self):
         class MockCRM:

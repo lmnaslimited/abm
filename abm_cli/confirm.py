@@ -104,6 +104,21 @@ def _association_signature(rows):
     return sorted((str(row.get("lookup_source") or ""), str(row.get("url") or "")) for row in rows)
 
 
+def _preflight_candidate_identities(result):
+    seen_names, seen_domains = {}, {}
+    for index, item in enumerate(result.get("assessments", [])):
+        doc = item.get("document") or {}
+        name = normalized_legal_name(doc.get("organization_name") or doc.get("company_name")
+                                     or doc.get("lead_name") or doc.get("product_name"))
+        domain = canonical_domain(doc.get("website") or doc.get("website_url"))
+        for identity, seen, label in ((name, seen_names, "normalized legal name"),
+                                      (domain, seen_domains, "canonical domain")):
+            if identity and identity in seen:
+                raise ValueError(f"Candidate {index + 1} duplicates candidate {seen[identity] + 1} by {label}; refusing import.")
+            if identity:
+                seen[identity] = index
+
+
 def _find_existing_assessment(api, doctype, item, document_name, source_rows, references):
     assessment = item["assessment"]
     filters = [[doctype, "document_type", "=", assessment["document_type"]],
@@ -141,7 +156,7 @@ def _find_existing_assessment(api, doctype, item, document_name, source_rows, re
     return next(iter(unique.values()), None)
 
 
-def _verify_document(actual, proposal, *, doctype, created, expected_name=None):
+def _verify_document(actual, proposal, *, doctype, created, expected_name=None, meta=None):
     if not actual or actual.get("name") != expected_name:
         raise RuntimeError(f"{doctype} read-back identity mismatch.")
     if created:
@@ -151,10 +166,31 @@ def _verify_document(actual, proposal, *, doctype, created, expected_name=None):
                 continue
             if found != expected:
                 raise RuntimeError(f"{doctype} read-back mismatch for {actual['name']}.{field}.")
-    elif doctype == "CRM Organization":
-        if (normalized_legal_name(actual.get("organization_name")) != normalized_legal_name(proposal.get("organization_name"))
-                and canonical_domain(actual.get("website")) != canonical_domain(proposal.get("website"))):
-            raise RuntimeError(f"Existing CRM Organization {actual['name']} no longer matches the candidate identity.")
+    else:
+        if doctype == "CRM Organization":
+            same_name = (normalized_legal_name(actual.get("organization_name"))
+                         == normalized_legal_name(proposal.get("organization_name")))
+            same_domain = (bool(canonical_domain(actual.get("website")))
+                           and canonical_domain(actual.get("website")) == canonical_domain(proposal.get("website")))
+            if same_name or same_domain:
+                return
+        identity_fields = _identity_fields(meta or {})
+        matched = False
+        for field in identity_fields:
+            expected = proposal.get(field)
+            found = actual.get(field)
+            if expected in (None, "") or found in (None, ""):
+                continue
+            if field == "organization_name":
+                matched = normalized_legal_name(found) == normalized_legal_name(expected)
+            elif field == "website":
+                matched = canonical_domain(found) == canonical_domain(expected)
+            else:
+                matched = _normalized(found) == _normalized(expected)
+            if matched:
+                break
+        if not matched:
+            raise RuntimeError(f"Existing {doctype} {actual['name']} no longer matches the candidate identity.")
 
 
 def _source_match(api, doctype, source):
@@ -195,6 +231,7 @@ def _confirm(package_dir: Path, api, *, apply=False):
         result, contract, assessment,
         category_values={r.get("category_name") for r in categories.get("categories", []) if r.get("category_name")},
     )
+    _preflight_candidate_identities(result)
     raw = staged_path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if report.get("prepared_assessment") != assessment.get("name") or report.get("result_sha256") != digest:
@@ -227,7 +264,8 @@ def _confirm(package_dir: Path, api, *, apply=False):
         source_creation_enabled = bool(int(source_creation_setting or 0))
 
     doctypes = {"target": target_doctype, "assessment": "CRM Assessment",
-                "assessment_questions": "Assessment Questions"}
+                "assessment_questions": "Assessment Questions",
+                "assessment_source_rows": "Assessment Lookup Sources"}
     if source_creation_enabled:
         doctypes.update({"source": "Assessment Lookup Source", "assessment_source_rows": "Assessment Lookup Sources",
                          "territories": "Territories", "assessment_categories": "Assessment Categories"})
@@ -246,12 +284,12 @@ def _confirm(package_dir: Path, api, *, apply=False):
         source_meta = _fieldmap(live["source"])
         if source_meta.get("applicable_territories", {}).get("options") != doctypes["territories"] or source_meta.get("applicable_assessment_categories", {}).get("options") != doctypes["assessment_categories"]:
             raise ValueError("Assessment Lookup Source association tables do not match live child DocType metadata.")
-        if assessment_meta.get("lookup_sources", {}).get("options") != doctypes["assessment_source_rows"]:
-            raise ValueError("CRM Assessment lookup-source table does not match live DocType metadata.")
         if not {"territory"}.issubset(_fields(live["territories"])) or not {"assessment_category"}.issubset(_fields(live["assessment_categories"])):
             raise ValueError("Assessment Lookup Source child fields do not match live DocType metadata.")
-        if not {"lookup_source", "url"}.issubset(association_fields):
-            raise ValueError("Assessment Lookup Sources fields do not match live DocType metadata.")
+    association_fields = _fields(live["assessment_source_rows"])
+    if (assessment_meta.get("lookup_sources", {}).get("options") != doctypes["assessment_source_rows"]
+            or not {"lookup_source", "url"}.issubset(association_fields)):
+        raise ValueError("CRM Assessment lookup-source table does not match live DocType metadata.")
     for i, item in enumerate(result["assessments"]):
         unknown = set(item["document"]) - target_fields
         if unknown:
@@ -397,12 +435,12 @@ def _confirm(package_dir: Path, api, *, apply=False):
                       "document": target_name, "document_type": target_doctype})
         _write_manifest(manifest_path, manifest)
         target = api.get_doc(target_doctype, target_name)
-        _verify_document(target, doc, doctype=target_doctype, created=document_created, expected_name=target_name)
+        _verify_document(target, doc, doctype=target_doctype, created=document_created,
+                         expected_name=target_name, meta=live["target"])
         assessment_name = state.get("assessment")
-        source_rows = []
+        source_rows = [{"lookup_source": src.get("lookup_source"), "url": src.get("url")}
+                       for src in assessment.get("lookup_sources", []) if src.get("lookup_source")]
         if source_creation_enabled:
-            source_rows = [{"lookup_source": src.get("lookup_source"), "url": src.get("url")}
-                           for src in assessment.get("lookup_sources", []) if src.get("lookup_source")]
             for source in result["assessment_lookup_source"]:
                 actual = created_sources[(source["source_name"], source["url"])]
                 source_rows.append({"lookup_source": actual["name"], "url": source["url"]})
