@@ -1,67 +1,306 @@
 from __future__ import annotations
+
 import json
+import math
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+from urllib.parse import urlunsplit
+
+
+CONFIG_FIELDS = (
+    "assessment_category", "question", "weightage", "close_ended", "mandatory",
+    "additional_lookup_sources", "ai_prompt_instructions",
+)
+AI_FIELDS = ("ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence")
+QUESTION_FIELDS = set(CONFIG_FIELDS + AI_FIELDS)
+EVIDENCE_LABELS = (
+    "Assessment question", "Finding", "Evidence classification", "AI confidence",
+    "AI rating", "Weighted score", "Sources",
+)
+
+
+def canonical_url(value):
+    parts = urlsplit((value or "").strip())
+    host = (parts.hostname or "").casefold()
+    try:
+        port = parts.port
+    except ValueError:
+        return (value or "").strip().rstrip("/").casefold()
+    if port and not ((parts.scheme.casefold() == "http" and port == 80) or
+                     (parts.scheme.casefold() == "https" and port == 443)):
+        host = f"{host}:{port}"
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((parts.scheme.casefold(), host, path, parts.query, ""))
+
 
 def load_contract(crm_assessment: dict):
     raw = crm_assessment.get("result_contract")
     if isinstance(raw, str):
         try:
-            contract = json.loads(raw)
+            return json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(f"CRM result_contract is invalid JSON: {exc}") from exc
-    elif isinstance(raw, dict):
-        contract = raw
-    else:
-        raise ValueError("CRM assessment has no result_contract.")
-    return contract
+    if isinstance(raw, dict):
+        return raw
+    raise ValueError("CRM assessment has no result_contract.")
 
-def validate_result(result: dict, contract: dict):
-    if isinstance(contract, list):
-        raise ValueError(
-            "CRM result_contract contains individual typed contracts, not a top-level collection schema; "
-            "the result cannot be safely validated for collection."
-        )
-    if not isinstance(contract, dict):
-        raise ValueError("CRM result_contract must be a JSON object or a supported typed-contract list.")
-    # Contract layouts can evolve in CRM. Support standard JSON Schema contracts
-    # without inventing a parallel local schema.
-    schema = contract.get("json_schema") or contract.get("schema")
-    if schema:
+
+def _output_contract(contract):
+    # Current prepared packages contain the collection schema at the root. Earlier
+    # packages embed it under output_contract. Both are CRM-authored contracts.
+    output = contract.get("output_contract", contract)
+    if not isinstance(output, dict):
+        raise ValueError("CRM collection result_contract must be a JSON object.")
+    return output
+
+
+def _fieldnames(schema):
+    return {f["fieldname"] for f in schema.get("fields", []) if f.get("fieldname")}
+
+
+def _required(schema):
+    return set(schema.get("required", [])) | {
+        f["fieldname"] for f in schema.get("fields", [])
+        if f.get("required") and f.get("fieldname")
+    }
+
+
+def _same(a, b):
+    # JSON values should preserve types; Python considers True == 1, which is not
+    # suitable for checking prepared configuration verbatim.
+    return type(a) is type(b) and a == b
+
+
+class _EvidenceParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.labels, self.paragraphs, self.hrefs, self.links = [], [], [], []
+        self._p = False
+        self._text = ""
+        self._strong = False
+        self._strong_text = ""
+        self._anchor = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "p":
+            self._p, self._text = True, ""
+        elif tag == "strong":
+            self._strong, self._strong_text = True, ""
+        elif tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.hrefs.append(href)
+                self.links.append([href, ""])
+                self._anchor = len(self.links) - 1
+
+    def handle_data(self, data):
+        if self._p:
+            self._text += data
+            if self._anchor is not None:
+                self.links[self._anchor][1] += data
+        if self._strong:
+            self._strong_text += data
+
+    def handle_endtag(self, tag):
+        if tag == "strong":
+            label = self._strong_text.strip().rstrip(":")
+            if label in EVIDENCE_LABELS:
+                self.labels.append(label)
+            self._strong = False
+        elif tag == "a":
+            self._anchor = None
+        elif tag == "p" and self._p:
+            self.paragraphs.append(self._text.strip())
+            self._p = False
+
+
+def _parse_sources(raw):
+    if raw in (None, ""):
+        return []
+    if isinstance(raw, str):
         try:
-            from jsonschema import Draft202012Validator
-        except ImportError as exc:
-            raise RuntimeError("Result validation requires the 'jsonschema' dependency; install the project with pip install -e .") from exc
-        errors = sorted(Draft202012Validator(schema).iter_errors(result),
-                        key=lambda e: list(e.path))
-        if errors:
-            raise ValueError("Result does not match CRM contract:\n" + "\n".join(
-                f"- {'/'.join(map(str, e.path)) or '<root>'}: {e.message}" for e in errors
-            ))
-    required_top = contract.get("required_top_level")
-    if required_top:
-        missing = [k for k in required_top if k not in result]
-        if missing:
-            raise ValueError(f"Missing required top-level keys: {missing}")
-    if "assessments" not in result or not isinstance(result["assessments"], list):
-        raise ValueError("Result must contain an assessments array.")
-    if "assessment_lookup_source" in result and not isinstance(result["assessment_lookup_source"], list):
-        raise ValueError("assessment_lookup_source must be an array.")
-    return result
+            raw = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("A question's additional_lookup_sources is invalid JSON.") from exc
+    if not isinstance(raw, list):
+        raise ValueError("additional_lookup_sources must be an array.")
+    return raw
 
-def enforce_qualification_limit(result: dict, contract: dict):
-    limit = contract.get("maximum_qualified_results")
-    if limit is None:
-        return
-    if not isinstance(limit, int) or limit < 0:
-        raise ValueError("maximum_qualified_results must be a non-negative integer.")
-    # Count only entries explicitly marked qualified by the contract's configured
-    # disposition key/value. No implicit inference from scores.
-    key = contract.get("qualification_disposition_field", "qualification_status")
-    qualified_value = contract.get("qualified_value", "Qualified")
-    count = sum(
-        1 for item in result["assessments"]
-        if isinstance(item, dict)
-        and isinstance(item.get("assessment"), dict)
-        and item["assessment"].get(key) == qualified_value
-    )
-    if count > limit:
-        raise ValueError(f"Result has {count} qualified entries; CRM limit is {limit}.")
+
+def supplied_sources(crm_assessment):
+    values = set()
+    for src in crm_assessment.get("lookup_sources", []):
+        values.add((str(src.get("lookup_source") or "").strip().casefold(),
+                    canonical_url(src.get("url"))))
+    for q in crm_assessment.get("assessment_questions", []):
+        for src in _parse_sources(q.get("additional_lookup_sources")):
+            values.add((str(src.get("source_name") or "").strip().casefold(),
+                        canonical_url(src.get("url"))))
+    return values
+
+
+def _validate_evidence(q, prepared, path):
+    raw = q.get("ai_supporting_evidence")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{path}: ai_supporting_evidence must be a non-empty HTML fragment.")
+    parser = _EvidenceParser()
+    try:
+        parser.feed(raw)
+        parser.close()
+    except Exception as exc:
+        raise ValueError(f"{path}: invalid evidence HTML: {exc}") from exc
+    if parser.labels != list(EVIDENCE_LABELS):
+        raise ValueError(f"{path}: evidence must contain the seven required sections in order.")
+    if len(parser.paragraphs) != 4:
+        raise ValueError(f"{path}: evidence must use four paragraphs in the required layout.")
+    sources_paragraph = parser.paragraphs[3]
+    no_source_reported = "no sufficiently reliable public source located" in sources_paragraph.casefold()
+    if (not parser.hrefs and not no_source_reported) or any(
+        urlsplit(u).scheme not in ("http", "https") or not urlsplit(u).netloc for u in parser.hrefs
+    ) or any(text.strip() != href for href, text in parser.links):
+        raise ValueError(f"{path}: Sources must link to exact inspected HTTP(S) URLs or explicitly report none located.")
+    expected_question = str(prepared.get("question") or "")
+    if expected_question not in parser.paragraphs[0]:
+        raise ValueError(f"{path}: first evidence paragraph must contain the exact assessment question.")
+    if not parser.paragraphs[1]:
+        raise ValueError(f"{path}: the Finding paragraph must not be empty.")
+
+    status, confidence = q.get("ai_evidence_status"), q.get("ai_confidence")
+    rating = q.get("ai_rating")
+    if status not in ("Supported", "Inferred", "Insufficient"):
+        raise ValueError(f"{path}: invalid ai_evidence_status {status!r}.")
+    if confidence not in ("Low", "Medium", "High"):
+        raise ValueError(f"{path}: invalid ai_confidence {confidence!r}.")
+    if isinstance(rating, bool) or not isinstance(rating, (int, float)) or not math.isfinite(rating):
+        raise ValueError(f"{path}: ai_rating must be a finite number.")
+    if rating < 0 or rating > 1 or round(rating * 10) != rating * 10:
+        raise ValueError(f"{path}: ai_rating must use the configured 0.0–1.0 scale in 0.1 increments.")
+    narrative = parser.paragraphs[2]
+    if status not in narrative or f"AI confidence: {confidence}" not in narrative:
+        raise ValueError(f"{path}: narrative classification and confidence must match the AI fields.")
+    if status == "Insufficient":
+        if rating != 0 or confidence != "Low":
+            raise ValueError(f"{path}: Insufficient evidence requires rating 0 and Low confidence.")
+        if "AI rating: Not assigned" not in narrative or "Weighted score: Not scored" not in narrative:
+            raise ValueError(f"{path}: Insufficient evidence must say Not assigned and Not scored.")
+    else:
+        if "AI rating:" not in narrative or "Weighted score:" not in narrative:
+            raise ValueError(f"{path}: supported/inferred evidence must show rating and weighted score.")
+        w = float(prepared.get("weightage") or 0)
+        weighted = round(float(rating) * w, 2)
+        if f"AI rating: {rating}" not in narrative or f"Weighted score: {weighted:.2f} / {w:.2f}" not in narrative:
+            raise ValueError(f"{path}: evidence weighted-score narrative does not match the configured formula.")
+
+
+def validate_result(result: dict, contract: dict, crm_assessment: dict | None = None,
+                    *, organization_fields=None, category_values=None, territory_values=None):
+    if not isinstance(contract, dict):
+        raise ValueError("CRM result_contract must be a JSON object.")
+    output = _output_contract(contract)
+    if not isinstance(result, dict):
+        raise ValueError("Result must be a JSON object.")
+    if set(result) != {"assessments", "assessment_lookup_source"}:
+        raise ValueError("Missing required top-level keys or unsupported top-level fields; result must contain exactly assessments and assessment_lookup_source.")
+    if not isinstance(result["assessments"], list) or not isinstance(result["assessment_lookup_source"], list):
+        raise ValueError("assessments and assessment_lookup_source must be arrays.")
+    parent_fields = _fieldnames(output["assessments"]["items"]["properties"]["assessment"])
+    parent_required = _required(output["assessments"]["items"]["properties"]["assessment"])
+    qschema = next(f["child_schema"] for f in output["assessments"]["items"]["properties"]["assessment"]["fields"] if f.get("fieldname") == "assessment_questions")
+    qfields, qrequired = _fieldnames(qschema), _required(qschema)
+    doc_schema = output["assessments"]["items"]["properties"]["document"]
+    docfields, docrequired = _fieldnames(doc_schema), _required(doc_schema)
+    if crm_assessment is None:
+        raise ValueError("Prepared CRM assessment is required for validation.")
+    prepared_questions = crm_assessment.get("assessment_questions") or []
+    prepared_values = {k: crm_assessment.get(k) for k in parent_fields if k != "assessment_questions"}
+    allowed_doc_fields = set(organization_fields) if organization_fields is not None else docfields
+    allowed_categories = set(category_values) if category_values is not None else {
+        c.get("category_name") for c in []
+    }
+    valid_territories = set(territory_values) if territory_values is not None else {
+        crm_assessment.get("territory")
+    } - {None, ""}
+    candidates_eligible = 0
+    threshold = float((crm_assessment.get("abm_configuration") or {}).get("qualification_threshold") or 0)
+    conf = crm_assessment.get("abm_configuration") or {}
+    mandatory_zero_disqualifies = bool(int(conf.get("set_0_score_on_unqualified_mandatory_question") or 0))
+
+    for ci, item in enumerate(result["assessments"]):
+        path = f"assessments[{ci}]"
+        if not isinstance(item, dict) or set(item) != {"assessment", "document"}:
+            raise ValueError(f"{path} must contain exactly assessment and document.")
+        a, doc = item["assessment"], item["document"]
+        if not isinstance(a, dict) or set(a) != parent_fields or not parent_required.issubset(a):
+            raise ValueError(f"{path}.assessment has missing or unsupported parent fields.")
+        for k, expected in prepared_values.items():
+            if not _same(a.get(k), expected):
+                raise ValueError(f"{path}.assessment.{k} must match the prepared assessment.")
+        if a.get("document_type") == "CRM Organization" and a.get("document") not in (None, ""):
+            raise ValueError(f"{path}.assessment.document must be empty for a proposed Organization.")
+        if not isinstance(doc, dict):
+            raise ValueError(f"{path}.document must be an object.")
+        if not docrequired.issubset(doc) or set(doc) - allowed_doc_fields:
+            raise ValueError(f"{path}.document has missing or non-writable Organization fields.")
+        if any(k in doc for k in ("name", "doctype", "owner", "creation", "modified")):
+            raise ValueError(f"{path}.document must not include Frappe identifiers or system fields.")
+        if not isinstance(a["assessment_questions"], list) or len(a["assessment_questions"]) != len(prepared_questions):
+            raise ValueError(f"{path} must contain the same question count as the prepared assessment.")
+        if not a["assessment_questions"]:
+            raise ValueError(f"{path} must contain prepared question rows.")
+        weighted_total, mandatory_negative = 0.0, False
+        for qi, (q, p) in enumerate(zip(a["assessment_questions"], prepared_questions)):
+            qp = f"{path}.assessment_questions[{qi}]"
+            if not isinstance(q, dict) or set(q) != qfields or not qrequired.issubset(q):
+                raise ValueError(f"{qp} has missing or unsupported question fields.")
+            for key in CONFIG_FIELDS:
+                if not _same(q.get(key), p.get(key)):
+                    raise ValueError(f"{qp}.{key} differs from prepared configuration.")
+            _validate_evidence(q, p, qp)
+            weighted_total += round(float(q["ai_rating"] or 0) * float(q["weightage"] or 0), 2)
+            mandatory_negative |= bool(q.get("mandatory")) and float(q["ai_rating"] or 0) == 0
+        if round(weighted_total, 2) >= threshold and not (mandatory_zero_disqualifies and mandatory_negative):
+            candidates_eligible += 1
+
+    # Check source records against the actual CRM-authored schema and all supplied sources.
+    source_schema = output["assessment_lookup_source"]["items"]
+    source_fields = _fieldnames(source_schema)
+    source_required = _required(source_schema)
+    supplied = supplied_sources(crm_assessment)
+    categories = set(category_values) if category_values is not None else None
+    territories = valid_territories
+    seen_urls = set()
+    for i, src in enumerate(result["assessment_lookup_source"]):
+        path = f"assessment_lookup_source[{i}]"
+        if not isinstance(src, dict) or set(src) - source_fields or not source_required.issubset(src):
+            raise ValueError(f"{path} does not match Assessment Lookup Source metadata.")
+        name, url = src.get("source_name"), src.get("url")
+        if not isinstance(name, str) or not name.strip() or not isinstance(url, str):
+            raise ValueError(f"{path} requires source_name and url.")
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"{path}.url must be an absolute HTTP(S) URL.")
+        sig = (name.strip().casefold(), canonical_url(url))
+        url_sig = canonical_url(url)
+        if sig in supplied or url_sig in {s[1] for s in supplied} or url_sig in seen_urls:
+            raise ValueError(f"{path} duplicates a supplied or proposed lookup source.")
+        seen_urls.add(url_sig)
+        for field, child_field, known in (("applicable_territories", "territory", territories),
+                                          ("applicable_assessment_categories", "assessment_category", categories)):
+            rows = src.get(field) or []
+            if not isinstance(rows, list):
+                raise ValueError(f"{path}.{field} must be an array.")
+            for row in rows:
+                if not isinstance(row, dict) or set(row) != {child_field}:
+                    raise ValueError(f"{path}.{field} rows must contain only {child_field}.")
+                if known is not None and row[child_field] not in known:
+                    raise ValueError(f"{path}.{field} contains unknown CRM value {row[child_field]!r}.")
+
+    limit = conf.get("qualification_limit")
+    if limit is not None and candidates_eligible > int(limit):
+        raise ValueError(f"Result has {candidates_eligible} qualification-eligible candidates; CRM limit is {limit}.")
+    return {"candidate_count": len(result["assessments"]),
+            "qualification_eligible_count": candidates_eligible,
+            "new_lookup_source_count": len(result["assessment_lookup_source"]),
+            "checks_performed": ["collection shape", "prepared assessment identity", "question configuration and order",
+                                 "AI field values and evidence format", "Organization writable fields",
+                                 "source metadata and duplicates", "qualification configuration"]}

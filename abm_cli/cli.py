@@ -6,6 +6,7 @@ from .frappe import FrappeClient
 from .crm import CRMService
 from .package import build_package, zip_package, safe_id, timestamp_utc
 from .collect import collect
+from .confirm import confirm
 
 def build_parser():
     p = argparse.ArgumentParser(prog="abm", description="LMNAs Account-Based Marketing CLI")
@@ -27,6 +28,10 @@ def build_parser():
     col.add_argument("--package", required=True, type=Path, help="Directory containing the three package JSON files")
     col.add_argument("--result", required=True, type=Path, help="result.json or ZIP containing result.json")
     col.add_argument("--out", type=Path, help="Output directory for validation report")
+
+    con = sub.add_parser("confirm", help="Preview or import a previously validated result")
+    con.add_argument("--package", required=True, type=Path, help="Run folder containing package/ and collected/, or the package directory")
+    con.add_argument("--apply", action="store_true", help="Perform CRM writes after preview and staged-result checks")
 
     return p
 
@@ -107,6 +112,11 @@ def main():
                 args.result, args.package,
                 args.out or (args.package / "collected")
             )
+            print(json.dumps(report, indent=2))
+        elif args.command == "confirm":
+            package_dir = args.package / "package" if (args.package / "package" / "crm_assessment.json").is_file() else args.package
+            api = FrappeClient(cfg["crm"])
+            report = confirm(package_dir, api, apply=args.apply)
             print(json.dumps(report, indent=2))
         return 0
     except Exception as exc:

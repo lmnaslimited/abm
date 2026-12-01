@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from abm_cli.collect import collect
-from abm_cli.contract import load_contract, validate_result, enforce_qualification_limit
+from abm_cli.contract import load_contract, validate_result
 
 
 class CollectContractTests(unittest.TestCase):
@@ -25,19 +25,19 @@ class CollectContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); package = root/'package'; package.mkdir()
             (package/'crm_assessment.json').write_text(json.dumps({'result_contract':contract_text}))
+            (package/'assessment_categories.json').write_text(json.dumps({'categories':[]}))
             result = root/'result.json'; result.write_text(json.dumps({'assessments':[]}))
             out = root/'collected'
-            with self.assertRaisesRegex(ValueError, 'not a top-level collection schema'):
+            with self.assertRaisesRegex(ValueError, 'result_contract'):
                 collect(result, package, out)
             self.assertFalse(out.exists())
 
-    def test_qualification_limit_zero_is_not_reinterpreted(self):
-        result = {'assessments': [{'assessment': {'qualification_status':'Qualified'}}]}
-        with self.assertRaisesRegex(ValueError, 'CRM limit is 0'):
-            enforce_qualification_limit(result, {
-                'maximum_qualified_results':0,
-                'qualification_disposition_field':'qualification_status',
-                'qualified_value':'Qualified',
-            })
+    def test_qualification_limit_comes_from_prepared_configuration(self):
+        fixture = Path(__file__).parent / 'fixtures' / 'crm_assessment_00290'
+        assessment = json.loads((fixture/'package'/'crm_assessment.json').read_text())
+        result = json.loads((fixture/'results.json').read_text())
+        assessment['abm_configuration']['qualification_limit'] = 0
+        with self.assertRaisesRegex(ValueError, 'qualification-eligible'):
+            validate_result(result, load_contract(assessment), assessment)
 
 if __name__ == '__main__': unittest.main()

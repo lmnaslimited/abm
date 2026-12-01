@@ -1,6 +1,6 @@
 # LMNAs ABM CLI v2 — integration bundle
 
-This bundle implements the agreed **prepare → external research → collect/validate** workflow and includes the revised research master prompt.
+This bundle implements the **prepare → external research → collect/validate → confirm/import** workflow and includes the existing research master prompt.
 
 ## Important integration boundary
 
@@ -8,7 +8,7 @@ The CLI calls Frappe only through the installed `fr api` executable. Site select
 
 The CRM-generated `result_contract` remains authoritative. The CLI does not generate or rewrite the contract.
 
-`collect` currently validates and stages the returned result; CRM writeback is not implemented. The live generated result contract and CRM-side create/update semantics are not available in this checkout, so writeback cannot safely be asserted or enabled.
+`collect` validates and stages results without CRM writes. `confirm` revalidates the staged result, checks live metadata and previews planned changes by default. CRM writes require the explicit `--apply` flag and are followed by read-back verification. No writeback was performed by the automated regression tests.
 
 ## Package layout
 
@@ -61,6 +61,12 @@ Collect a JSON result or a ZIP containing exactly one `result.json` or `research
 ```bash
 abm collect --package runs/CRM-ASS-00001 --result result.json
 abm collect --package runs/CRM-ASS-00001 --result research-output.zip
+
+# Preview a previously validated result (no writes)
+abm confirm --package runs/CRM-ASS-00001/<UTC timestamp>
+
+# Import and verify a previously validated result
+abm confirm --package runs/CRM-ASS-00001/<UTC timestamp> --apply
 ```
 
 ## Verified CRM integration notes
@@ -81,13 +87,15 @@ The live Organization Template's `result_contract` is a JSON array containing se
 - Three-file package generation.
 - CRM organization exclusion projection.
 - Assessment category identity projection.
-- Result staging only when a supported top-level contract is present. The live typed-contract array is rejected before staging.
+- Collection-level result validation against the CRM-generated contract and prepared CRM assessment, including question configuration, AI-only fields, evidence HTML, metadata fields, supplied-source duplicates, and qualification eligibility.
+- Atomic result staging with hash, prepared assessment identity, timestamp, counts, checks, and a status that distinguishes staging from import.
+- `confirm` preview and explicit import modes, live metadata checks, duplicate checks, persistent per-candidate import manifest, retry reuse, and read-back verification.
 - Unit coverage for `fr` command construction/parsing, config-row matching, projections, package preservation, and fail-closed collection behavior.
 
 `fr api` GET route patterns verified by the existing CRM foundation are `document/<percent-encoded-doctype>/<percent-encoded-name>` and `document/<percent-encoded-doctype>`, with `fields`, `filters`, `limit`, and `start` passed as `-F` arguments. Prepare method behavior and write endpoints still need verification in the configured container.
 
-## Remaining integration work: CRM import
+## Import boundary
 
-Writeback remains incomplete. It requires an agreed collection-level CRM result contract, a Lead template settings row or explicit override/configuration, and a verified prepare API create contract so the parent CRM Assessment is created exactly once. Read-only metadata confirms possible source fields, but does not establish safe duplicate keys or transaction semantics for imports.
+The regression suite uses the CRM-ASS-00290 package/result fixture and mocked CRM responses. It does not issue CRM writes. Live DocType metadata was inspected read-only, but a production import, Frappe permission behavior for the integration user, and the live write/read-back API path still require a controlled non-production or explicitly authorized import run before treating writeback as operationally verified.
 
 Run mock tests with `python3 -m unittest discover -s tests -v`. The CLI entry point can be checked with `python3 -m abm_cli.cli --help`.
