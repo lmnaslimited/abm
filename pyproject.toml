@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lmnas-abm-cli"
+version = "2.0.0"
+description = "CRM-driven ABM research preparation and result collection for LMNAs"
+requires-python = ">=3.11"
+dependencies = ["jsonschema>=4.21"]
+
+[project.scripts]
+abm = "abm_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["abm_cli*"]

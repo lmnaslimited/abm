@@ -1,0 +1,23 @@
+[crm]
+prepare_assessment_method = "prepare_assessment"
+timeout_seconds = 60
+
+[crm.fields]
+organization_name = "organization_name"
+organization_website = "website"
+# Set these to the exact fieldnames used by your CRM Organization DocType.
+organization_exclusion_fields = ["name", "organization_name", "website"]
+
+[crm.doctypes]
+settings = "ABM Settings"
+default_templates_child = "ABM Default Templates"
+assessment_template = "Assessment Template"
+crm_assessment = "CRM Assessment"
+organization = "CRM Organization"
+lead = "CRM Lead"
+product = "CRM Product"
+assessment_category = "Assessment Category"
+
+[package]
+output_dir = "runs"
+# These are projection fields, not a locally defined result schema.

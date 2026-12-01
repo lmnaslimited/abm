@@ -1,0 +1,117 @@
+from __future__ import annotations
+import argparse, json, sys
+from pathlib import Path
+from .config import load_config
+from .frappe import FrappeClient
+from .crm import CRMService
+from .package import build_package, zip_package, safe_id, timestamp_utc
+from .collect import collect
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="abm", description="LMNAs Account-Based Marketing CLI")
+    p.add_argument("--config", help="Path to abm.toml")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    prep = sub.add_parser("prepare", help="Create CRM assessment and research package")
+    prep.add_argument("--org", nargs="?", const="__DISCOVER__", required=True,
+                      help="No value: organization discovery; value: existing Organization")
+    mode = prep.add_mutually_exclusive_group()
+    mode.add_argument("--lead", action="store_true",
+                      help="Lead discovery for the Organization supplied to --org")
+    mode.add_argument("--product",
+                      help="Product assessment for the Organization supplied to --org")
+    prep.add_argument("--template", help="Override the ABM Settings default template")
+    prep.add_argument("--out", type=Path, help="Override package output directory")
+
+    col = sub.add_parser("collect", help="Validate a research result against the packaged CRM contract")
+    col.add_argument("--package", required=True, type=Path, help="Directory containing the three package JSON files")
+    col.add_argument("--result", required=True, type=Path, help="result.json or ZIP containing result.json")
+    col.add_argument("--out", type=Path, help="Output directory for validation report")
+
+    return p
+
+def run_prepare(args, cfg, crm):
+    settings = crm.settings()
+    territory = settings.get("default_territory")
+    if not territory:
+        raise ValueError("ABM Settings.default_territory is empty.")
+
+    if args.org == "__DISCOVER__":
+        mode, organization, product = "organization", None, None
+        target_dt = crm.doctypes["organization"]
+    elif args.lead:
+        if not args.org or args.org == "__DISCOVER__":
+            raise ValueError("--lead requires --org <existing CRM Organization>.")
+        mode, organization, product = "lead", args.org, None
+        target_dt = crm.doctypes["lead"]
+        crm.api.get_doc(crm.doctypes["organization"], organization)
+    elif args.product:
+        if not args.org or args.org == "__DISCOVER__":
+            raise ValueError("--product requires --org <existing CRM Organization>.")
+        mode, organization, product = "product", args.org, args.product
+        target_dt = crm.doctypes["product"]
+        crm.api.get_doc(crm.doctypes["organization"], organization)
+        crm.api.get_doc(target_dt, product)
+    else:
+        raise ValueError("Invalid prepare mode.")
+
+    template_document = product if mode == "product" else None
+    template, template_cfg = crm.resolve_template(target_dt, args.template, template_document)
+    template_cfg = dict(template_cfg)
+    template_cfg["enable_abm_source_creation"] = settings.get("enable_abm_source_creation", 0)
+    created, prepared = crm.prepare_assessment(
+        template, territory, mode, organization=organization, product=product,
+        template_config=template_cfg,
+    )
+    assessment_name = created.get("name")
+    if not assessment_name:
+        raise RuntimeError("CRM did not return the created CRM Assessment name.")
+
+    # Re-read the persisted parent so the package reflects the CRM record, not a
+    # client-side reconstruction.
+    parent = crm.api.get_doc(crm.doctypes["crm_assessment"], assessment_name)
+    parent["abm_configuration"] = {
+        key: template_cfg[key] for key in (
+            "document_type", "document", "disable_document_creation",
+            "qualification_threshold", "set_0_score_on_unqualified_mandatory_question",
+            "qualification_limit", "enable_abm_source_creation",
+        ) if key in template_cfg
+    }
+    exclusions = crm.organization_exclusions()
+    categories = crm.assessment_categories(parent)
+
+    assessment_id = safe_id(assessment_name)
+    output_root = args.out or Path(cfg.get("package", {}).get("output_dir", "runs"))
+    run_folder = output_root / assessment_id / timestamp_utc()
+    package_dir = run_folder / "package"
+    build_package(package_dir, parent, exclusions, categories)
+    zip_path = run_folder / f"{assessment_id}.zip"
+    zip_package(package_dir, zip_path)
+    print(f"CRM Assessment: {assessment_name}")
+    print(f"Run folder: {run_folder}")
+    print(f"Package directory: {package_dir}")
+    print(f"Package ZIP: {zip_path}")
+    print(f"Mode: {mode}; template: {template}; territory: {territory}")
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        cfg = load_config(args.config)
+        if args.command == "prepare":
+            api = FrappeClient(cfg["crm"])
+            crm = CRMService(api, cfg["crm"])
+            run_prepare(args, cfg, crm)
+        elif args.command == "collect":
+            report = collect(
+                args.result, args.package,
+                args.out or (args.package / "collected")
+            )
+            print(json.dumps(report, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())
