@@ -50,6 +50,9 @@ abm prepare --org "CRM-ORG-00001" --lead
 # Product assessment for an existing Organization
 abm prepare --org "CRM-ORG-00001" --product "ITEM-CODE-001"
 
+# Product assessments for every Product configured in ABM Settings
+abm prepare --org "CRM-ORG-00001" --product
+
 # Any mode can override the CRM default template
 abm prepare --org --template "ASSTP-CRM Organization-01"
 abm prepare --org "CRM-ORG-00001" --lead --template "LEAD-TEMPLATE"
@@ -71,11 +74,11 @@ abm confirm --package runs/CRM-ASS-00001/<UTC timestamp> --apply
 
 ## Verified CRM integration notes
 
-Read-only checks were run in the authenticated `lmnas-frappectl` container with `fr api` and `fr doctype show`. `ABM Settings` is Single, its territory is `Europe`, source creation is enabled, and its template rows configure one Organization plus three Product-specific templates. There is no configured Lead default. Product defaults are selected by both `document_type` and `document`.
+Earlier read-only checks found ABM Settings configured for one Organization and three Product-specific templates, with no default Lead template. Product templates are selected by `document_type` and `document`. The current container has no configured `fr` site profile, so CRM state and writes cannot be verified from this checkout until the approved profile is restored.
 
 Verified fields include Organization `organization_name` and `website`; `Assessment Category` `category_name`, `description`, `disabled`, `applicable_document_type`, and `applicable_document`; Lookup Source masters `source_name`, `url`, `disabled`, `applicable_territories`, and `applicable_assessment_categories`; and the child `Assessment Lookup Sources` with `lookup_source` and `url`. `Assessment Questions` and the source association tables are embedded child records.
 
-The live Organization Template's `result_contract` is a JSON array containing separate `ASSESSMENT` v1.1 and `ORGANIZATION` v1.0 contract schemas. It is not a top-level schema for the requested `{assessments, assessment_lookup_source}` collection payload. The collector therefore fails closed on this contract shape and performs no CRM writes. The `prepare_assessment` method's create behavior could not be inspected: the container has the CLI but not the CRM application source, and invoking the mutating method against production would violate the non-destructive verification requirement.
+The supplied CRM-ASS-00290 result has the `{assessments, assessment_lookup_source}` envelope, but none of its candidates contains `crm_assessment_id`. Confirm requires an explicit prepared-assessment ID before updating a prepared record, to avoid replacing or duplicating it.
 
 ## Current implementation scope
 

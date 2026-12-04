@@ -23,6 +23,54 @@ def inputs():
     return assessment, result, load_contract(assessment), {r["category_name"] for r in categories["categories"]}
 
 
+def collect_with_prepared_candidate(package, out_dir, result=None):
+    value = copy.deepcopy(result) if result is not None else json.loads((FIXTURE / "results.json").read_text())
+    value["assessments"][0]["crm_assessment_id"] = "CRM-ASS-00290"
+    result_path = Path(out_dir).parent.parent / "result-with-prepared-id.json"
+    result_path.write_text(json.dumps(value))
+    return collect(result_path, package, out_dir), value
+
+
+class PreparedAssessmentProxy:
+    """Expose the package's prepared assessment in CRM mocks used by Confirm tests."""
+    def __init__(self, api, prepared):
+        self.api, self.prepared = api, copy.deepcopy(prepared)
+    def __setattr__(self, name, value):
+        if name in {"api", "prepared"}:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self.api, name, value)
+    def __getattr__(self, name): return getattr(self.api, name)
+    def get_list(self, doctype, *, fields=None, filters=None, **kwargs):
+        if (doctype == "CRM Assessment" and filters
+                and filters[0][:3] == ["CRM Assessment", "name", "="]
+                and filters[0][3] == self.prepared.get("name")):
+            return [{"name":self.prepared["name"]}]
+        return self.api.get_list(doctype, fields=fields, filters=filters, **kwargs)
+    def get_doc(self, doctype, name):
+        try:
+            return self.api.get_doc(doctype, name)
+        except (KeyError, LookupError):
+            if doctype == "CRM Assessment" and name == self.prepared.get("name"):
+                return copy.deepcopy(self.prepared)
+            raise
+    def update(self, doctype, name, doc):
+        if hasattr(self.api, "update"):
+            return self.api.update(doctype, name, doc)
+        current = self.get_doc(doctype, name)
+        current.update(copy.deepcopy(doc))
+        self.prepared = copy.deepcopy(current)
+        docs = getattr(self.api, "docs", None)
+        if docs is not None:
+            docs[(doctype, name)] = current
+        writes = getattr(self.api, "writes", None)
+        if isinstance(writes, int):
+            self.api.writes += 1
+        elif isinstance(writes, list):
+            writes.append(copy.deepcopy(doc))
+        return {"name":name}
+
+
 class ActualResultRegressionTests(unittest.TestCase):
     def test_complete_actual_result_passes_and_is_not_modified(self):
         assessment, result, contract, categories = inputs()
@@ -36,6 +84,8 @@ class ActualResultRegressionTests(unittest.TestCase):
         self.assertEqual(report["candidate_count"], 3)
         self.assertEqual(report["qualification_eligible_count"], 3)
         self.assertEqual(report["new_lookup_source_count"], 3)
+        self.assertEqual(report["prepared_candidate_mapping"], "missing_explicit_id")
+        self.assertIsNone(report["prepared_candidate_index"])
         self.assertEqual(validate_result(result, contract, assessment, category_values=categories)["candidate_count"], 3)
 
     def test_failed_revalidation_removes_success_looking_stage(self):
@@ -163,12 +213,20 @@ class ActualResultRegressionTests(unittest.TestCase):
             package = run / "package"; package.mkdir()
             for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
                 (package / filename).write_bytes((PACKAGE / filename).read_bytes())
-            collect(FIXTURE / "results.json", package, package / "collected")
-            api = ReadOnlyCRM()
+            collect_with_prepared_candidate(package, package / "collected")
+            api = PreparedAssessmentProxy(ReadOnlyCRM(), json.loads((package / "crm_assessment.json").read_text()))
             report = confirm(package, api, apply=False)
             self.assertEqual(report["status"], "DRY_RUN_NO_WRITES")
             self.assertEqual(len(report["planned_operations"]), 6)
             self.assertEqual(api.writes, 0)
+            missing_package = run / "missing-id-package"; missing_package.mkdir()
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
+                (missing_package / filename).write_bytes((PACKAGE / filename).read_bytes())
+            collect(FIXTURE / "results.json", missing_package, missing_package / "collected")
+            missing_api = PreparedAssessmentProxy(ReadOnlyCRM(), json.loads((missing_package / "crm_assessment.json").read_text()))
+            with self.assertRaisesRegex(ValueError, "exactly one candidate with crm_assessment_id"):
+                confirm(missing_package, missing_api, apply=True)
+            self.assertEqual(missing_api.writes, 0)
 
     def test_ambiguous_existing_matches_and_disabled_creation_fail_closed(self):
         class ReadOnlyCRM:
@@ -198,7 +256,7 @@ class ActualResultRegressionTests(unittest.TestCase):
             if disable_creation:
                 assessment["abm_configuration"]["disable_document_creation"] = 1
                 (package / "crm_assessment.json").write_text(json.dumps(assessment))
-            collect(FIXTURE / "results.json", package, package / "collected")
+            collect_with_prepared_candidate(package, package / "collected")
             return package
 
         with tempfile.TemporaryDirectory() as temp:
@@ -206,7 +264,7 @@ class ActualResultRegressionTests(unittest.TestCase):
             package = prepare_staged(root)
             result = json.loads((FIXTURE / "results.json").read_text())
             first = result["assessments"][0]["document"]
-            api = ReadOnlyCRM()
+            api = PreparedAssessmentProxy(ReadOnlyCRM(), json.loads((package / "crm_assessment.json").read_text()))
             api.org_rows = [
                 {"name":"ORG-NAME-MATCH", "organization_name":first["organization_name"] + " Ltd", "website":"https://other.test"},
                 {"name":"ORG-DOMAIN-MATCH", "organization_name":"Unrelated Name", "website":first["website"]},
@@ -223,7 +281,7 @@ class ActualResultRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             package = prepare_staged(Path(temp), disable_creation=True)
             with self.assertRaisesRegex(ValueError, "Document creation is disabled"):
-                confirm(package, ReadOnlyCRM(), apply=False)
+                confirm(package, PreparedAssessmentProxy(ReadOnlyCRM(), json.loads((package / "crm_assessment.json").read_text())), apply=False)
 
     def test_confirm_rejects_package_artifact_changes(self):
         class MustNotCallCRM:
@@ -307,10 +365,10 @@ class ActualResultRegressionTests(unittest.TestCase):
             result["assessment_lookup_source"] = []
             source_result = Path(temp) / "result.json"
             source_result.write_text(json.dumps(result))
-            collect(source_result, package, package / "collected")
+            collect_with_prepared_candidate(package, package / "collected", result)
             candidate = result["assessments"][0]["document"]
             existing = {"name":configured_name, **candidate}
-            api = ExistingDocumentCRM(existing)
+            api = PreparedAssessmentProxy(ExistingDocumentCRM(existing), assessment)
             report = confirm(package, api, apply=True)
             self.assertEqual(report["status"], "IMPORTED_AND_READ_BACK_VERIFIED")
             self.assertEqual(len(api.writes), 1)
@@ -321,15 +379,18 @@ class ActualResultRegressionTests(unittest.TestCase):
 
     def test_existing_lead_and_product_modes_preserve_target_relationships(self):
         class ModeCRM:
-            def __init__(self, doctype, identity_field, target_name):
+            def __init__(self, doctype, identity_field, target_name, prepared):
                 self.target = {"name": target_name, identity_field: "Mode Candidate"}
                 self.doctype, self.identity_field = doctype, identity_field
-                self.docs = {(doctype, target_name): self.target}
+                self.docs = {(doctype, target_name): self.target,
+                             ("CRM Assessment",prepared["name"]):copy.deepcopy(prepared)}
                 self.writes = []
             def get_doc(self, doctype, name):
                 if doctype == "DocType":
                     if name in {"CRM Lead", "CRM Product"}:
                         fields = [{"fieldname": self.identity_field, "fieldtype": "Data", "unique": 1}]
+                        if name == "CRM Lead":
+                            fields.append({"fieldname":"organization", "fieldtype":"Link", "options":"CRM Organization"})
                         return {"name":name, "autoname":f"field:{self.identity_field}", "fields":fields}
                     fieldsets = {
                         "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "reference_doctype", "reference_document", "prepared_from_template"],
@@ -340,8 +401,11 @@ class ActualResultRegressionTests(unittest.TestCase):
                     return {"name":name, "fields":[{"fieldname":f,"fieldtype":"Table" if f in options else "Data","options":options.get(f)} for f in fieldsets[name]]}
                 return copy.deepcopy(self.docs[(doctype, name)])
             def get_list(self, doctype, **kwargs): return []
+            def update(self, doctype, name, doc):
+                self.writes.append(("update", doctype, name, copy.deepcopy(doc)))
+                self.docs[(doctype,name)].update(copy.deepcopy(doc))
             def insert(self, doc):
-                self.writes.append(copy.deepcopy(doc))
+                self.writes.append(("insert", doc["doctype"], None, copy.deepcopy(doc)))
                 name = "CRM-ASS-MODE"
                 saved = {k:copy.deepcopy(v) for k,v in doc.items() if k != "doctype"}
                 saved["name"] = name
@@ -359,30 +423,79 @@ class ActualResultRegressionTests(unittest.TestCase):
                 assessment = json.loads((package / "crm_assessment.json").read_text())
                 assessment["document_type"] = target_doctype
                 assessment["document"] = target_name
+                if target_doctype == "CRM Lead":
+                    assessment["reference_doctype"] = "CRM Organization"
+                    assessment["reference_document"] = "ORG-MODE"
                 assessment["abm_configuration"].update({"document_type":target_doctype, "document":target_name,
                                                          "disable_document_creation":1, "enable_abm_source_creation":0})
                 contract = json.loads(assessment["result_contract"])
                 document_schema = contract["assessments"]["items"]["properties"]["document"]
-                document_schema.update({"doctype":target_doctype, "fields":[{"fieldname":identity_field,"required":True}],
+                doc_fields = [{"fieldname":identity_field,"required":True}]
+                if target_doctype == "CRM Lead":
+                    doc_fields.append({"fieldname":"organization", "fieldtype":"Link", "options":"CRM Organization", "required":True})
+                document_schema.update({"doctype":target_doctype, "fields":doc_fields,
                                         "required":[identity_field]})
                 assessment["result_contract"] = json.dumps(contract)
                 (package / "crm_assessment.json").write_text(json.dumps(assessment))
                 result = json.loads((FIXTURE / "results.json").read_text())
                 result["assessments"] = result["assessments"][:1]
                 item = result["assessments"][0]
-                item["document"] = {identity_field:"Mode Candidate"}
+                if target_doctype == "CRM Product":
+                    item.pop("document")
+                    item["crm_assessment_id"] = assessment["name"]
+                else:
+                    item["document"] = {identity_field:"Mode Candidate", "organization":"ORG-MODE"}
                 item["assessment"]["document_type"] = target_doctype
                 item["assessment"]["document"] = target_name
+                if target_doctype == "CRM Lead":
+                    item["crm_assessment_id"] = assessment["name"]
                 result["assessment_lookup_source"] = []
                 result_path = Path(temp) / "result.json"; result_path.write_text(json.dumps(result))
                 collect(result_path, package, package / "collected")
-                api = ModeCRM(target_doctype, identity_field, target_name)
+                api = ModeCRM(target_doctype, identity_field, target_name, assessment)
+                if target_doctype == "CRM Lead":
+                    api = PreparedAssessmentProxy(api, assessment)
                 report = confirm(package, api, apply=True)
                 self.assertEqual(report["status"], "IMPORTED_AND_READ_BACK_VERIFIED")
-                written = next(doc for doc in api.writes if doc["doctype"] == "CRM Assessment")
+                written = next(doc for _, dt, _, doc in api.writes if dt == "CRM Assessment")
                 self.assertEqual(written["document_type"], target_doctype)
                 self.assertEqual(written["document"], target_name)
-                self.assertEqual(api.docs[("CRM Assessment", "CRM-ASS-MODE")]["document_type"], target_doctype)
+                self.assertEqual(api.docs[("CRM Assessment", assessment["name"])]["document_type"], target_doctype)
+                if target_doctype == "CRM Lead":
+                    self.assertEqual(api.docs[("CRM Assessment", assessment["name"])]["reference_doctype"], "CRM Organization")
+                    self.assertEqual(api.docs[("CRM Assessment", assessment["name"])]["reference_document"], "ORG-MODE")
+                else:
+                    self.assertTrue(all(operation[0] == "update" for operation in api.writes))
+
+    def test_product_collect_requires_all_stable_prepared_product_ids_and_ignores_limit(self):
+        assessment, result, contract, categories = inputs()
+        assessment["document_type"] = "CRM Product"
+        assessment["document"] = "ITEM-1"
+        assessment["abm_configuration"].update({"document_type":"CRM Product", "document":"ITEM-1",
+                                                 "qualification_limit":1})
+        first = copy.deepcopy(assessment)
+        first.update({"name":"CRM-ASS-PRODUCT-1", "document":"ITEM-1"})
+        second = copy.deepcopy(assessment)
+        second.update({"name":"CRM-ASS-PRODUCT-2", "document":"ITEM-2"})
+        assessment["name"] = first["name"]
+        assessment["prepared_assessments"] = [first, second]
+        result["assessments"] = result["assessments"][:2]
+        for product, prepared_id, item in zip(("ITEM-1", "ITEM-2"), (first["name"], second["name"]), result["assessments"]):
+            item.pop("document")
+            item["crm_assessment_id"] = prepared_id
+            item["assessment"]["document_type"] = "CRM Product"
+            item["assessment"]["document"] = product
+        result["assessment_lookup_source"] = []
+        validation = validate_result(result, contract, assessment, category_values=categories)
+        self.assertEqual(validation["candidate_count"], 2)
+        self.assertEqual(validation["qualification_eligible_count"], 2)
+        missing = copy.deepcopy(result); missing["assessments"].pop()
+        with self.assertRaisesRegex(ValueError, "omits prepared Product"):
+            validate_result(missing, contract, assessment, category_values=categories)
+        unexpected = copy.deepcopy(result)
+        unexpected["assessments"][1]["assessment"]["document"] = "ITEM-UNPREPARED"
+        with self.assertRaisesRegex(ValueError, "unexpected Product|identity does not match"):
+            validate_result(unexpected, contract, assessment, category_values=categories)
 
     def test_mocked_import_verifies_readback_and_completed_retry_is_idempotent(self):
         class MockCRM:
@@ -428,7 +541,7 @@ class ActualResultRegressionTests(unittest.TestCase):
             package = Path(temp) / "package"; package.mkdir()
             for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
                 (package / filename).write_bytes((PACKAGE / filename).read_bytes())
-            collect(FIXTURE / "results.json", package, package / "collected")
+            collect_with_prepared_candidate(package, package / "collected")
             api = MockCRM()
             original_write = confirm_module._write_manifest
             interrupted = {"done": False}
@@ -443,15 +556,17 @@ class ActualResultRegressionTests(unittest.TestCase):
             confirm_module._write_manifest = lose_manifest_update
             try:
                 with self.assertRaisesRegex(OSError, "accepted assessment insert"):
-                    confirm(package, api, apply=True)
+                    confirm(package, PreparedAssessmentProxy(api, json.loads((package / "crm_assessment.json").read_text())), apply=True)
             finally:
                 confirm_module._write_manifest = original_write
             manifest = json.loads((package / "collected" / "import_manifest.json").read_text())
             self.assertEqual(manifest["status"], "failed")
-            report = confirm(package, api, apply=True)
+            report = confirm(package, PreparedAssessmentProxy(api, json.loads((package / "crm_assessment.json").read_text())), apply=True)
             self.assertEqual(report["status"], "IMPORTED_AND_READ_BACK_VERIFIED")
             self.assertEqual(len(api.docs), 9)  # three Organizations, three assessments, three new sources
-            self.assertEqual(api.assessments, 3)
+            self.assertEqual(api.assessments, 2)  # prepared assessment updated; only two were inserted
+            self.assertEqual(api.docs[("CRM Assessment", "CRM-ASS-00290")]["document"],
+                             json.loads((FIXTURE / "results.json").read_text())["assessments"][0]["document"]["organization_name"])
             for (doctype, _), doc in api.docs.items():
                 if doctype == "CRM Assessment":
                     self.assertEqual(doc["document_type"], "CRM Organization")
@@ -459,7 +574,7 @@ class ActualResultRegressionTests(unittest.TestCase):
                     self.assertTrue(all("score" not in row and "rating" not in row and "accept_ai" not in row for row in doc["assessment_questions"]))
                     self.assertEqual(len(doc["lookup_sources"]), 7)
             before = api.writes
-            retry = confirm(package, api, apply=True)
+            retry = confirm(package, PreparedAssessmentProxy(api, json.loads((package / "crm_assessment.json").read_text())), apply=True)
             self.assertEqual(retry["status"], "ALREADY_IMPORTED_AND_VERIFIED")
             self.assertEqual(api.writes, before)
 
@@ -494,9 +609,9 @@ class ActualResultRegressionTests(unittest.TestCase):
             package = Path(temp) / "package"; package.mkdir()
             for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
                 (package / filename).write_bytes((PACKAGE / filename).read_bytes())
-            collect(FIXTURE / "results.json", package, package / "collected")
+            collect_with_prepared_candidate(package, package / "collected")
             with self.assertRaisesRegex(RuntimeError, "Organization read-back mismatch"):
-                confirm(package, MismatchCRM(), apply=True)
+                confirm(package, PreparedAssessmentProxy(MismatchCRM(), json.loads((package / "crm_assessment.json").read_text())), apply=True)
 
 
 if __name__ == "__main__":

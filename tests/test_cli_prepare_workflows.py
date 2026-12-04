@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -65,5 +67,48 @@ class PrepareWorkflowTests(unittest.TestCase):
         crm.api.get_doc.assert_any_call('CRM Organization','Org A')
         crm.api.get_doc.assert_any_call('CRM Product','LENS CPQ')
         crm.resolve_template.assert_called_with('CRM Product','CUSTOM-TPL','LENS CPQ')
+
+    def test_bare_product_flag_selects_all_configured_products(self):
+        parser = build_parser()
+        args = parser.parse_args(['prepare', '--org', 'ORG-1', '--product'])
+        self.assertEqual(args.product, '__ALL__')
+
+        class MultiProductCRM:
+            doctypes = {'organization':'CRM Organization','lead':'CRM Lead','product':'CRM Product',
+                        'crm_assessment':'CRM Assessment'}
+            def __init__(self):
+                self.created = []
+                self.api = Mock()
+            def settings(self):
+                return {'default_territory':'Europe','enable_abm_source_creation':1,
+                        'assessment_templates':[
+                            {'document_type':'CRM Product','document':'ITEM-1','assessment_template':'TPL-1','qualification_threshold':10},
+                            {'document_type':'CRM Product','document':'ITEM-2','assessment_template':'TPL-2','qualification_threshold':20},
+                        ]}
+            def resolve_template(self, doctype, override, document=None):
+                row = next(row for row in self.settings()['assessment_templates'] if row['document'] == document)
+                return row['assessment_template'], row
+            def prepare_assessment(self, template, territory, mode, **kwargs):
+                name = f'CRM-ASS-{kwargs["product"]}'
+                self.created.append((name, kwargs['product'], template))
+                return {'name':name}, {}
+            def organization_exclusions(self): return []
+            def assessment_categories(self, parent): return []
+
+        with tempfile.TemporaryDirectory() as temp:
+            args.out = Path(temp) / 'runs'
+            crm = MultiProductCRM()
+            parents = {f'CRM-ASS-ITEM-{n}': {'name':f'CRM-ASS-ITEM-{n}','doctype':'CRM Assessment',
+                       'document_type':'CRM Product','document':f'ITEM-{n}','reference_doctype':'CRM Organization',
+                       'reference_document':'ORG-1','assessment_questions':[],'lookup_sources':[],
+                       'result_contract':'{}'} for n in (1,2)}
+            crm.api.get_doc.side_effect = lambda dt, name: parents.get(name, {'name':name})
+            with contextlib.redirect_stdout(io.StringIO()):
+                run_prepare(args, {'package':{'output_dir':str(args.out)}}, crm)
+            self.assertEqual([row[1] for row in crm.created], ['ITEM-1','ITEM-2'])
+            package_file = next(args.out.glob('*/*/package/crm_assessment.json'))
+            packaged = json.loads(package_file.read_text())
+            self.assertEqual([row['document'] for row in packaged['prepared_assessments']], ['ITEM-1','ITEM-2'])
+            self.assertEqual([row['name'] for row in packaged['prepared_assessments']], ['CRM-ASS-ITEM-1','CRM-ASS-ITEM-2'])
 
 if __name__ == '__main__': unittest.main()

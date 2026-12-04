@@ -19,8 +19,8 @@ def build_parser():
     mode = prep.add_mutually_exclusive_group()
     mode.add_argument("--lead", action="store_true",
                       help="Lead discovery for the Organization supplied to --org")
-    mode.add_argument("--product",
-                      help="Product assessment for the Organization supplied to --org")
+    mode.add_argument("--product", nargs="?", const="__ALL__",
+                      help="Product assessment for --org: specify a Product name, or omit the name to prepare all configured Products")
     prep.add_argument("--template", help="Override the ABM Settings default template")
     prep.add_argument("--out", type=Path, help="Override package output directory")
 
@@ -41,7 +41,11 @@ def run_prepare(args, cfg, crm):
     if not territory:
         raise ValueError("ABM Settings.default_territory is empty.")
 
-    if args.org == "__DISCOVER__":
+    if args.org == "__DISCOVER__" and args.lead:
+        raise ValueError("--lead requires --org <existing CRM Organization>.")
+    elif args.org == "__DISCOVER__" and args.product is not None:
+        raise ValueError("--product requires --org <existing CRM Organization>.")
+    elif args.org == "__DISCOVER__":
         mode, organization, product = "organization", None, None
         target_dt = crm.doctypes["organization"]
     elif args.lead:
@@ -50,16 +54,75 @@ def run_prepare(args, cfg, crm):
         mode, organization, product = "lead", args.org, None
         target_dt = crm.doctypes["lead"]
         crm.api.get_doc(crm.doctypes["organization"], organization)
-    elif args.product:
+    elif args.product is not None:
         if not args.org or args.org == "__DISCOVER__":
             raise ValueError("--product requires --org <existing CRM Organization>.")
-        mode, organization, product = "product", args.org, args.product
+        mode, organization = "product", args.org
         target_dt = crm.doctypes["product"]
         crm.api.get_doc(crm.doctypes["organization"], organization)
-        crm.api.get_doc(target_dt, product)
     else:
         raise ValueError("Invalid prepare mode.")
 
+    if mode == "product" and args.product == "__ALL__":
+        configured = [row for row in settings.get("assessment_templates", [])
+                      if row.get("document_type") == target_dt and row.get("document")]
+        if not configured:
+            raise ValueError("ABM Settings has no configured Product assessments.")
+        products = []
+        for row in configured:
+            product_name = row["document"]
+            if any(existing["document"] == product_name for existing in products):
+                raise ValueError(f"ABM Settings contains duplicate Product assessment rows for {product_name}.")
+            crm.api.get_doc(target_dt, product_name)
+            template, resolved = crm.resolve_template(target_dt, args.template, product_name)
+            products.append({"document": product_name, "assessment_template": template,
+                             "configuration": dict(resolved)})
+        assessments = []
+        for product_row in products:
+            template_cfg = product_row["configuration"]
+            template_cfg["enable_abm_source_creation"] = settings.get("enable_abm_source_creation", 0)
+            created, _ = crm.prepare_assessment(
+                product_row["assessment_template"], territory, "product", organization=organization,
+                product=product_row["document"], template_config=template_cfg,
+            )
+            if not created.get("name"):
+                raise RuntimeError(f"CRM did not return a CRM Assessment name for Product {product_row['document']}.")
+            parent = crm.api.get_doc(crm.doctypes["crm_assessment"], created["name"])
+            parent["abm_configuration"] = {
+                key: template_cfg[key] for key in (
+                    "document_type", "document", "disable_document_creation",
+                    "qualification_threshold", "set_0_score_on_unqualified_mandatory_question",
+                    "qualification_limit", "enable_abm_source_creation",
+                ) if key in template_cfg
+            }
+            assessments.append(parent)
+        primary = dict(assessments[0])
+        primary["prepared_assessments"] = assessments
+        exclusions = crm.organization_exclusions()
+        categories = []
+        seen_categories = set()
+        for parent in assessments:
+            for category in crm.assessment_categories(parent):
+                if category.get("name") not in seen_categories:
+                    categories.append(category)
+                    seen_categories.add(category.get("name"))
+        assessment_id = safe_id(primary["name"])
+        output_root = args.out or Path(cfg.get("package", {}).get("output_dir", "runs"))
+        run_folder = output_root / assessment_id / timestamp_utc()
+        package_dir = run_folder / "package"
+        build_package(package_dir, primary, exclusions, categories)
+        zip_path = run_folder / f"{assessment_id}.zip"
+        zip_package(package_dir, zip_path)
+        print(f"CRM Assessments: {', '.join(item['name'] for item in assessments)}")
+        print(f"Run folder: {run_folder}")
+        print(f"Package directory: {package_dir}")
+        print(f"Package ZIP: {zip_path}")
+        print(f"Mode: product; Products: {', '.join(item.get('document', '') for item in assessments)}; territory: {territory}")
+        return
+
+    product = args.product if mode == "product" else None
+    if mode == "product":
+        crm.api.get_doc(target_dt, product)
     template_document = product if mode == "product" else None
     template, template_cfg = crm.resolve_template(target_dt, args.template, template_document)
     template_cfg = dict(template_cfg)

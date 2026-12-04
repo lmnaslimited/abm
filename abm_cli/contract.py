@@ -245,32 +245,64 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     document_schema_type = doc_schema.get("doctype") or crm_assessment.get("document_type") or "document"
     docfields, docrequired = _fieldnames(doc_schema), _required(doc_schema)
     prepared_questions = crm_assessment.get("assessment_questions") or []
-    prepared_values = {k: crm_assessment.get(k) for k in parent_fields if k != "assessment_questions"}
     allowed_doc_fields = set(organization_fields) if organization_fields is not None else docfields
     valid_territories = set(territory_values) if territory_values is not None else {
         crm_assessment.get("territory")
     } - {None, ""}
     candidates_eligible = 0
-    threshold = float((crm_assessment.get("abm_configuration") or {}).get("qualification_threshold") or 0)
     conf = crm_assessment.get("abm_configuration") or {}
-    mandatory_zero_disqualifies = bool(int(conf.get("set_0_score_on_unqualified_mandatory_question") or 0))
     document_type = crm_assessment.get("document_type") or conf.get("document_type")
+    product_mode = document_type == "CRM Product"
+    prepared_assessments = crm_assessment.get("prepared_assessments") or [crm_assessment]
+    prepared_by_product = {}
+    prepared_by_id = {}
+    if product_mode:
+        for prepared in prepared_assessments:
+            identity = prepared.get("document")
+            prepared_id = prepared.get("name")
+            if not identity or identity in prepared_by_product or not prepared_id or prepared_id in prepared_by_id:
+                raise ValueError("Prepared Product assessments must have unique Product identities and CRM Assessment IDs.")
+            prepared_by_product[identity] = prepared
+            prepared_by_id[prepared_id] = prepared
+        if not prepared_by_product:
+            raise ValueError("Product assessment package contains no prepared Product assessments.")
     source_setting = conf.get("enable_abm_source_creation")
     source_creation_enabled = (bool(int(source_setting or 0)) if source_setting is not None
                                else bool(contract.get("source_creation_enabled", False)))
     candidate_identities = []
+    seen_products = set()
 
     for ci, item in enumerate(result["assessments"]):
         path = f"assessments[{ci}]"
-        if not isinstance(item, dict) or set(item) != {"assessment", "document"}:
-            raise ValueError(f"{path} must contain exactly assessment and document.")
-        a, doc = item["assessment"], item["document"]
+        expected_item_fields = {"assessment", "crm_assessment_id"} if product_mode else {"assessment", "document"}
+        allowed_item_fields = expected_item_fields | ({"crm_assessment_id"} if not product_mode else set())
+        if (not isinstance(item, dict) or not expected_item_fields.issubset(item)
+                or set(item) - allowed_item_fields):
+            shape = "assessment only" if product_mode else "assessment and document"
+            raise ValueError(f"{path} must contain exactly {shape}.")
+        if "crm_assessment_id" in item and (not isinstance(item["crm_assessment_id"], str)
+                                             or not item["crm_assessment_id"].strip()):
+            raise ValueError(f"{path}.crm_assessment_id must be a non-empty CRM Assessment ID.")
+        a = item["assessment"]
+        candidate_prepared = prepared_by_id.get(item.get("crm_assessment_id")) if product_mode else crm_assessment
+        if product_mode:
+            if not candidate_prepared:
+                raise ValueError(f"{path} refers to an unexpected Product assessment.")
+            product_identity = candidate_prepared["document"]
+            if a.get("document") != product_identity:
+                raise ValueError(f"{path} Product identity does not match its CRM Assessment ID.")
+            if product_identity in seen_products:
+                raise ValueError(f"{path} duplicates Product assessment {product_identity}.")
+            seen_products.add(product_identity)
+        prepared_questions = candidate_prepared.get("assessment_questions") or []
+        prepared_values = {k: candidate_prepared.get(k) for k in parent_fields if k != "assessment_questions"}
+        doc = {} if product_mode else item["document"]
         if not isinstance(a, dict) or set(a) != parent_fields or not parent_required.issubset(a):
             raise ValueError(f"{path}.assessment has missing or unsupported parent fields.")
         for k, expected in prepared_values.items():
             if not _same(a.get(k), expected):
                 raise ValueError(f"{path}.assessment.{k} must match the prepared assessment.")
-        if (a.get("document_type") == "CRM Organization"
+        if (not product_mode and a.get("document_type") == "CRM Organization"
                 and prepared_values.get("document") in (None, "")
                 and a.get("document") not in (None, "")):
             raise ValueError(f"{path}.assessment.document must be empty for a proposed Organization.")
@@ -284,10 +316,19 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                     if (candidate_name and candidate_name == prior_name) or (candidate_domain and candidate_domain == prior_domain):
                         raise ValueError(f"{path} duplicates another candidate by normalized organization name or website domain.")
                 candidate_identities.append((candidate_name, candidate_domain))
-        if not docrequired.issubset(doc) or set(doc) - allowed_doc_fields:
+        if not product_mode and (not docrequired.issubset(doc) or set(doc) - allowed_doc_fields):
             raise ValueError(f"{path}.document has missing or non-writable {document_schema_type} fields.")
         if any(k in doc for k in ("name", "doctype", "owner", "creation", "modified")):
             raise ValueError(f"{path}.document must not include Frappe identifiers or system fields.")
+        if document_type == "CRM Lead" and candidate_prepared.get("reference_doctype"):
+            org_link_fields = [field["fieldname"] for field in doc_schema.get("fields", [])
+                               if field.get("fieldtype") == "Link"
+                               and field.get("options") == candidate_prepared["reference_doctype"]]
+            if len(org_link_fields) != 1:
+                raise ValueError(f"{path}: result contract must expose exactly one Link to the prepared Organization DocType.")
+            ref_field = org_link_fields[0]
+            if doc.get(ref_field) != candidate_prepared.get("reference_document"):
+                raise ValueError(f"{path}.document.{ref_field} must preserve the prepared Organization reference.")
         if not isinstance(a["assessment_questions"], list) or len(a["assessment_questions"]) != len(prepared_questions):
             raise ValueError(f"{path} must contain the same question count as the prepared assessment.")
         if not a["assessment_questions"]:
@@ -303,7 +344,10 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
             _validate_evidence(q, p, qp)
             weighted_total += round(float(q["ai_rating"] or 0) * float(q["weightage"] or 0), 2)
             mandatory_negative |= bool(q.get("mandatory")) and float(q["ai_rating"] or 0) == 0
-        if round(weighted_total, 2) >= threshold and not (mandatory_zero_disqualifies and mandatory_negative):
+        candidate_config = candidate_prepared.get("abm_configuration") or conf
+        candidate_threshold = float(candidate_config.get("qualification_threshold") or 0)
+        candidate_mandatory_rule = bool(int(candidate_config.get("set_0_score_on_unqualified_mandatory_question") or 0))
+        if round(weighted_total, 2) >= candidate_threshold and not (candidate_mandatory_rule and mandatory_negative):
             candidates_eligible += 1
 
     # Check source records against the actual CRM-authored schema and all supplied sources.
@@ -343,7 +387,10 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                     raise ValueError(f"{path}.{field} contains unknown CRM value {row[child_field]!r}.")
 
     limit = conf.get("qualification_limit")
-    if limit is not None and candidates_eligible > int(limit):
+    if product_mode and seen_products != set(prepared_by_product):
+        missing = sorted(set(prepared_by_product) - seen_products)
+        raise ValueError(f"Product result omits prepared Product assessments: {missing}.")
+    if not product_mode and limit is not None and candidates_eligible > int(limit):
         raise ValueError(f"Result has {candidates_eligible} qualification-eligible candidates; CRM limit is {limit}.")
     return {"candidate_count": len(result["assessments"]),
             "qualification_eligible_count": candidates_eligible,
