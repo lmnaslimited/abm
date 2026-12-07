@@ -103,6 +103,36 @@ def _same(a, b):
     return type(a) is type(b) and a == b
 
 
+def prepared_candidate_indices(result, crm_assessment):
+    """Return candidates explicitly tied to a prepared CRM Assessment.
+
+    Existing Organization/Lead result contracts carry that identity in the
+    assessment.document slot. Product items use crm_assessment_id because the
+    assessment.document slot identifies their Product.
+    """
+    prepared_id = crm_assessment.get("name")
+    if not prepared_id:
+        return []
+    document_type = crm_assessment.get("document_type") or (crm_assessment.get("abm_configuration") or {}).get("document_type")
+    indexes = []
+    for index, item in enumerate(result.get("assessments", [])):
+        if result_assessment_id(item) == prepared_id:
+            indexes.append(index)
+        elif document_type != "CRM Product" and (item.get("assessment") or {}).get("document") == prepared_id:
+            indexes.append(index)
+    return indexes
+
+
+def result_assessment_id(item):
+    """Read the optional CRM Assessment routing ID, wherever supplied."""
+    top_level = item.get("crm_assessment_id")
+    parent = item.get("assessment") or {}
+    nested = parent.get("crm_assessment_id") if isinstance(parent, dict) else None
+    if top_level and nested and top_level != nested:
+        raise ValueError("Conflicting crm_assessment_id values in result item.")
+    return top_level or nested
+
+
 class _EvidenceParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -271,6 +301,9 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                                else bool(contract.get("source_creation_enabled", False)))
     candidate_identities = []
     seen_products = set()
+    prepared_candidate_ids = set(prepared_candidate_indices(result, crm_assessment))
+    if len(prepared_candidate_ids) > 1:
+        raise ValueError(f"Multiple result candidates claim prepared CRM Assessment {crm_assessment.get('name')}.")
 
     for ci, item in enumerate(result["assessments"]):
         path = f"assessments[{ci}]"
@@ -280,11 +313,14 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                 or set(item) - allowed_item_fields):
             shape = "assessment only" if product_mode else "assessment and document"
             raise ValueError(f"{path} must contain exactly {shape}.")
-        if "crm_assessment_id" in item and (not isinstance(item["crm_assessment_id"], str)
-                                             or not item["crm_assessment_id"].strip()):
+        candidate_assessment_id = result_assessment_id(item)
+        if candidate_assessment_id is not None and (not isinstance(candidate_assessment_id, str)
+                                                     or not candidate_assessment_id.strip()):
             raise ValueError(f"{path}.crm_assessment_id must be a non-empty CRM Assessment ID.")
+        allowed_parent_fields = parent_fields | {"crm_assessment_id"}
         a = item["assessment"]
-        candidate_prepared = prepared_by_id.get(item.get("crm_assessment_id")) if product_mode else crm_assessment
+        is_prepared_candidate = ci in prepared_candidate_ids
+        candidate_prepared = prepared_by_id.get(candidate_assessment_id) if product_mode else crm_assessment
         if product_mode:
             if not candidate_prepared:
                 raise ValueError(f"{path} refers to an unexpected Product assessment.")
@@ -297,14 +333,18 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
         prepared_questions = candidate_prepared.get("assessment_questions") or []
         prepared_values = {k: candidate_prepared.get(k) for k in parent_fields if k != "assessment_questions"}
         doc = {} if product_mode else item["document"]
-        if not isinstance(a, dict) or set(a) != parent_fields or not parent_required.issubset(a):
+        if not isinstance(a, dict) or set(a) - allowed_parent_fields or parent_fields - set(a) or not parent_required.issubset(a):
             raise ValueError(f"{path}.assessment has missing or unsupported parent fields.")
         for k, expected in prepared_values.items():
+            if k == "document" and is_prepared_candidate and a.get(k) == crm_assessment.get("name"):
+                continue
+            if k == "crm_assessment_id":
+                continue
             if not _same(a.get(k), expected):
                 raise ValueError(f"{path}.assessment.{k} must match the prepared assessment.")
         if (not product_mode and a.get("document_type") == "CRM Organization"
                 and prepared_values.get("document") in (None, "")
-                and a.get("document") not in (None, "")):
+                and a.get("document") not in (None, "") and not is_prepared_candidate):
             raise ValueError(f"{path}.assessment.document must be empty for a proposed Organization.")
         if not isinstance(doc, dict):
             raise ValueError(f"{path}.document must be an object.")

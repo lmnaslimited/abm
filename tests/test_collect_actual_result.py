@@ -57,12 +57,17 @@ class PreparedAssessmentProxy:
     def update(self, doctype, name, doc):
         if hasattr(self.api, "update"):
             return self.api.update(doctype, name, doc)
+        is_prepared = doctype == "CRM Assessment" and name == self.prepared.get("name")
         current = self.get_doc(doctype, name)
         current.update(copy.deepcopy(doc))
-        self.prepared = copy.deepcopy(current)
+        if is_prepared:
+            self.prepared = copy.deepcopy(current)
         docs = getattr(self.api, "docs", None)
         if docs is not None:
             docs[(doctype, name)] = current
+        if (doctype == "CRM Assessment" and not is_prepared
+                and getattr(self.api, "fail_assessment_readback_once", False)):
+            self.api.assessment_readback_armed = True
         writes = getattr(self.api, "writes", None)
         if isinstance(writes, int):
             self.api.writes += 1
@@ -72,6 +77,18 @@ class PreparedAssessmentProxy:
 
 
 class ActualResultRegressionTests(unittest.TestCase):
+    def test_text_editor_readback_treats_html_entities_as_equivalent(self):
+        from abm_cli.confirm import _html_signature
+
+        self.assertEqual(
+            _html_signature("<p><strong>Finding:</strong> Zennaro&#x27;s official site.</p>"),
+            _html_signature("<p><strong>Finding:</strong> Zennaro's official site.</p>"),
+        )
+        self.assertNotEqual(
+            _html_signature("<p><strong>Finding:</strong> Original text.</p>"),
+            _html_signature("<p><strong>Finding:</strong> Changed text.</p>"),
+        )
+
     def test_complete_actual_result_passes_and_is_not_modified(self):
         assessment, result, contract, categories = inputs()
         result_path = FIXTURE / "results.json"
@@ -98,6 +115,18 @@ class ActualResultRegressionTests(unittest.TestCase):
                 collect(bad, PACKAGE, out)
             self.assertFalse((out / "validated_result.json").exists())
             self.assertFalse((out / "validation_report.json").exists())
+
+    def test_nested_prepared_id_with_null_document_is_update_routing_only(self):
+        assessment, result, contract, categories = inputs()
+        result["assessments"][0]["assessment"]["crm_assessment_id"] = "CRM-ASS-00290"
+        self.assertIsNone(result["assessments"][0]["assessment"]["document"])
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "result.json"
+            source.write_text(json.dumps(result))
+            report = collect(source, PACKAGE, Path(temp) / "collected")
+        self.assertEqual(report["prepared_candidate_index"], 0)
+        self.assertEqual(report["prepared_candidate_mapping"], "explicit_id")
+        self.assertEqual(validate_result(result, contract, assessment, category_values=categories)["candidate_count"], 3)
 
     def assert_invalid(self, result, assessment=None):
         assessment0, _, contract, categories = inputs()
@@ -499,9 +528,11 @@ class ActualResultRegressionTests(unittest.TestCase):
 
     def test_mocked_import_verifies_readback_and_completed_retry_is_idempotent(self):
         class MockCRM:
-            def __init__(self, *, mismatch_org_readback=False):
+            def __init__(self, *, mismatch_org_readback=False, fail_assessment_readback_once=False):
                 self.docs = {}; self.writes = 0; self.assessments = 0
                 self.mismatch_org_readback = mismatch_org_readback
+                self.fail_assessment_readback_once = fail_assessment_readback_once
+                self.assessment_readback_armed = False
             def get_doc(self, doctype, name):
                 metadata = {
                     "CRM Organization": ["organization_name", "no_of_employees", "currency", "annual_revenue", "website", "company_description"],
@@ -519,6 +550,11 @@ class ActualResultRegressionTests(unittest.TestCase):
                 record = copy.deepcopy(self.docs[(doctype, name)])
                 if doctype == "CRM Organization" and self.mismatch_org_readback:
                     record["website"] = "https://wrong.example/"
+                if (doctype == "CRM Assessment" and name != "CRM-ASS-00290"
+                        and self.assessment_readback_armed):
+                    self.fail_assessment_readback_once = False
+                    self.assessment_readback_armed = False
+                    record["assessment_questions"][0]["ai_rating"] = 0.0
                 return record
             def get_list(self, doctype, *, fields=None, filters=None, **kwargs):
                 rows = [doc for (dt, _), doc in self.docs.items() if dt == doctype]
@@ -533,6 +569,12 @@ class ActualResultRegressionTests(unittest.TestCase):
                 if doctype == "CRM Assessment":
                     self.assessments += 1; name = f"CRM-ASS-IMPORTED-{self.assessments}"
                 record = {k: copy.deepcopy(v) for k, v in doc.items() if k != "doctype"}
+                if doctype == "CRM Assessment":
+                    # Simulate CRM's insert hook replacing submitted AI values
+                    # with default template values until the subsequent update.
+                    for question in record.get("assessment_questions", []):
+                        question.update({"ai_rating":0.0, "ai_evidence_status":"Insufficient",
+                                         "ai_confidence":"Low", "ai_supporting_evidence":""})
                 record["name"] = name
                 self.docs[(doctype, name)] = record
                 return {"name": name}
@@ -577,6 +619,27 @@ class ActualResultRegressionTests(unittest.TestCase):
             retry = confirm(package, PreparedAssessmentProxy(api, json.loads((package / "crm_assessment.json").read_text())), apply=True)
             self.assertEqual(retry["status"], "ALREADY_IMPORTED_AND_VERIFIED")
             self.assertEqual(api.writes, before)
+
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "package"; package.mkdir()
+            for filename in ("crm_assessment.json", "assessment_categories.json", "organization_exclusion.json"):
+                (package / filename).write_bytes((PACKAGE / filename).read_bytes())
+            collect_with_prepared_candidate(package, package / "collected")
+            api = MockCRM(fail_assessment_readback_once=True)
+            proxy = PreparedAssessmentProxy(api, json.loads((package / "crm_assessment.json").read_text()))
+            with self.assertRaisesRegex(RuntimeError, "Assessment read-back mismatch.*ai_rating"):
+                confirm(package, proxy, apply=True)
+            manifest = json.loads((package / "collected" / "import_manifest.json").read_text())
+            failed_candidate = manifest["candidates"]["1"]
+            self.assertEqual(failed_candidate["status"], "failed")
+            self.assertTrue(failed_candidate["assessment"])
+            self.assertEqual(failed_candidate["failed_step"], "assessment_readback_pending")
+            assessment_id = failed_candidate["assessment"]
+            inserted_count = api.assessments
+            report = confirm(package, proxy, apply=True)
+            self.assertEqual(report["status"], "IMPORTED_AND_READ_BACK_VERIFIED")
+            self.assertEqual(api.assessments, inserted_count + 1)  # only candidate 3 was inserted on retry
+            self.assertEqual(manifest["candidates"]["1"]["assessment"], assessment_id)
 
     def test_readback_mismatch_fails_import(self):
         class MismatchCRM:

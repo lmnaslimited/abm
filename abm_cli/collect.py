@@ -2,7 +2,7 @@ from __future__ import annotations
 import hashlib, json, os, tempfile, zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from .contract import load_contract, validate_result
+from .contract import load_contract, prepared_candidate_indices, result_assessment_id, validate_result
 
 PACKAGE_ARTIFACTS = ("crm_assessment.json", "organization_exclusion.json", "assessment_categories.json")
 
@@ -51,7 +51,7 @@ def collect(result_path: Path, package_dir: Path, out_dir: Path):
         prepared_id = crm_assessment.get("name")
         if crm_assessment.get("document_type") == "CRM Product":
             expected_ids = {row.get("name") for row in crm_assessment.get("prepared_assessments", [])}
-            result_ids = {item.get("crm_assessment_id") for item in result.get("assessments", [])}
+            result_ids = {result_assessment_id(item) for item in result.get("assessments", [])}
             if not expected_ids:
                 expected_ids = {prepared_id}
             if result_ids != expected_ids:
@@ -59,15 +59,16 @@ def collect(result_path: Path, package_dir: Path, out_dir: Path):
             mapped_candidates = list(range(len(result.get("assessments", []))))
             mapping_type = "prepared_crm_assessment_id"
         else:
-            mapped_candidates = [index for index, item in enumerate(result.get("assessments", []))
-                                 if item.get("crm_assessment_id") == prepared_id]
+            mapped_candidates = prepared_candidate_indices(result, crm_assessment)
             if len(mapped_candidates) > 1:
                 raise ValueError(f"Multiple result candidates claim prepared CRM Assessment {prepared_id}.")
-            unknown_ids = [item.get("crm_assessment_id") for item in result.get("assessments", [])
-                           if item.get("crm_assessment_id") and item.get("crm_assessment_id") != prepared_id]
+            unknown_ids = [result_assessment_id(item) for item in result.get("assessments", [])
+                           if result_assessment_id(item) and result_assessment_id(item) != prepared_id]
             if unknown_ids:
                 raise ValueError(f"Result contains CRM Assessment IDs not present in this package: {unknown_ids}.")
-            mapping_type = "explicit_id" if mapped_candidates else "missing_explicit_id"
+            mapping_type = "prepared_assessment_document" if (
+                mapped_candidates and result_assessment_id(result["assessments"][mapped_candidates[0]]) != prepared_id
+            ) else ("explicit_id" if mapped_candidates else "missing_explicit_id")
     except Exception:
         staged.unlink(missing_ok=True)
         report_path.unlink(missing_ok=True)

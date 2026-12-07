@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
+from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 
 from .collect import package_hashes, read_result
 from .contract import (
     AI_FIELDS, CONFIG_FIELDS, canonical_domain, canonical_url, load_contract,
-    normalized_legal_name, validate_result,
+    normalized_legal_name, prepared_candidate_indices, result_assessment_id, validate_result,
 )
 
 
@@ -37,6 +40,11 @@ def _write_manifest(path, manifest):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _checkpoint(path, manifest, *, kind, index, step):
+    manifest["current_operation"] = {"kind": kind, "index": str(index), "step": step}
+    _write_manifest(path, manifest)
 
 
 def _all_documents(api, doctype, fields):
@@ -104,6 +112,57 @@ def _association_signature(rows):
     return sorted((str(row.get("lookup_source") or ""), str(row.get("url") or "")) for row in rows)
 
 
+class _HTMLSignature(HTMLParser):
+    """Compare Text Editor HTML independent of entity escaping and whitespace."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        # Frappe adds rel="noopener noreferrer" while saving Text Editor links.
+        attrs = tuple(sorted((key.casefold(), re.sub(r"\s+", " ", unescape(value or "")).strip())
+                             for key, value in attrs if key.casefold() != "rel"))
+        self.parts.append(("start", tag.casefold(), attrs))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        self.parts.append(("end", tag.casefold()))
+
+    def handle_data(self, data):
+        text = re.sub(r"\s+", " ", data).strip()
+        if text:
+            self.parts.append(("text", text))
+
+    def handle_entityref(self, name):
+        self.handle_data(unescape(f"&{name};"))
+
+    def handle_charref(self, name):
+        self.handle_data(unescape(f"&#{name};"))
+
+
+def _html_signature(value):
+    parser = _HTMLSignature()
+    parser.feed(str(value or ""))
+    parser.close()
+    return tuple(parser.parts)
+
+
+def _same_value(field, expected, actual):
+    if field == "ai_supporting_evidence":
+        return _html_signature(expected) == _html_signature(actual)
+    return expected == actual
+
+
+def _same_question_rows(expected, actual, fields):
+    if len(expected) != len(actual):
+        return False
+    return all(all(_same_value(field, left.get(field), right.get(field)) for field in fields)
+               for left, right in zip(expected, actual))
+
+
 def _preflight_candidate_identities(result):
     seen_names, seen_domains = {}, {}
     for index, item in enumerate(result.get("assessments", [])):
@@ -119,7 +178,7 @@ def _preflight_candidate_identities(result):
                 seen[identity] = index
 
 
-def _find_existing_assessment(api, doctype, item, document_name, source_rows, references):
+def _assessment_identity_matches(api, doctype, item, document_name, references):
     assessment = item["assessment"]
     filters = [[doctype, "document_type", "=", assessment["document_type"]],
                [doctype, "document", "=", document_name],
@@ -143,9 +202,20 @@ def _find_existing_assessment(api, doctype, item, document_name, source_rows, re
             *references.items(),
         )):
             continue
+        matches.append(persisted)
+    unique = {row.get("name"): row for row in matches if row.get("name")}
+    if len(unique) > 1:
+        raise ValueError(f"Ambiguous existing CRM Assessment identities: {sorted(unique)}.")
+    return list(unique.values())
+
+
+def _find_existing_assessment(api, doctype, item, document_name, source_rows, references):
+    assessment = item["assessment"]
+    matches = []
+    for persisted in _assessment_identity_matches(api, doctype, item, document_name, references):
         actual_questions = persisted.get("assessment_questions") or []
         expected_questions = assessment["assessment_questions"]
-        if not _same_rows(expected_questions, actual_questions, (*CONFIG_FIELDS, *AI_FIELDS)):
+        if not _same_question_rows(expected_questions, actual_questions, (*CONFIG_FIELDS, *AI_FIELDS)):
             continue
         if _association_signature(persisted.get("lookup_sources", [])) != _association_signature(source_rows):
             continue
@@ -218,7 +288,7 @@ def _confirm_products(api, assessment, result, manifest_path, manifest, *, apply
     by_product = {row.get("document"): row for row in prepared}
     if not prepared or len(by_product) != len(prepared) or None in by_product:
         raise ValueError("Product package must identify each prepared assessment by its Product document.")
-    items = {item["crm_assessment_id"]: item for item in result["assessments"]}
+    items = {result_assessment_id(item): item for item in result["assessments"]}
     prepared_ids = {row.get("name") for row in prepared}
     if len(items) != len(result["assessments"]) or set(items) != prepared_ids:
         raise ValueError("Product results must represent every prepared CRM Assessment ID exactly once.")
@@ -286,14 +356,14 @@ def _confirm_products(api, assessment, result, manifest_path, manifest, *, apply
         for field, value in proposed.items():
             if field == "assessment_questions":
                 continue
-            if saved.get(field) != value:
+            if not _same_value(field, value, saved.get(field)):
                 raise RuntimeError(f"Assessment read-back mismatch for {assessment_name}.{field}.")
         for field in ("reference_doctype", "reference_document", "prepared_from_template"):
             if prepared_parent.get(field) is not None and saved.get(field) != prepared_parent[field]:
                 raise RuntimeError(f"Prepared CRM Assessment {assessment_name} lost {field} during update.")
         questions = saved.get("assessment_questions") or []
         expected_questions = proposed["assessment_questions"]
-        if not _same_rows(expected_questions, questions, (*CONFIG_FIELDS, *AI_FIELDS)):
+        if not _same_question_rows(expected_questions, questions, (*CONFIG_FIELDS, *AI_FIELDS)):
             raise RuntimeError(f"Assessment read-back question mismatch for {assessment_name}.")
         if _association_signature(saved.get("lookup_sources", [])) != _association_signature(source_rows):
             raise RuntimeError(f"Assessment lookup-source associations did not read back for {assessment_name}.")
@@ -410,7 +480,7 @@ def _confirm(package_dir: Path, api, *, apply=False):
             unknown_question = set(question) - question_fields
             if unknown_question:
                 raise ValueError(f"Candidate {i + 1} question {qi + 1} has fields absent from writable Assessment Questions metadata: {sorted(unknown_question)}")
-        unknown_assessment = set(item["assessment"]) - assessment_fields
+        unknown_assessment = set(item["assessment"]) - assessment_fields - {"crm_assessment_id"}
         if unknown_assessment:
             raise ValueError(f"Candidate {i + 1} assessment has fields absent from writable CRM Assessment metadata: {sorted(unknown_assessment)}")
     if source_creation_enabled:
@@ -436,6 +506,10 @@ def _confirm(package_dir: Path, api, *, apply=False):
             or manifest.get("package_artifact_sha256") != current_package_hashes):
         raise ValueError("Import manifest conflicts with this prepared assessment or staged result.")
     was_completed = manifest.get("status") == "verified"
+    if apply and was_completed:
+        return {"status": "ALREADY_IMPORTED_AND_VERIFIED", "manifest": str(manifest_path),
+                "candidate_count": len(result["assessments"]),
+                "lookup_source_count": len(result["assessment_lookup_source"])}
     if product_mode:
         return _confirm_products(
             api, assessment, result, manifest_path, manifest, apply=apply, live=live,
@@ -447,8 +521,7 @@ def _confirm(package_dir: Path, api, *, apply=False):
                                  filters=[["CRM Assessment", "name", "=", prepared_id]], limit=2)
     if len(prepared_rows) != 1 or prepared_rows[0].get("name") != prepared_id:
         raise ValueError(f"Prepared CRM Assessment {prepared_id} is missing or ambiguous in CRM.")
-    mapped_prepared = [index for index, item in enumerate(result["assessments"])
-                       if item.get("crm_assessment_id") == prepared_id]
+    mapped_prepared = prepared_candidate_indices(result, assessment)
     if len(mapped_prepared) != 1:
         raise ValueError("Result must identify exactly one candidate with crm_assessment_id matching the prepared CRM Assessment.")
     prepared_candidate_index = mapped_prepared[0]
@@ -542,6 +615,8 @@ def _confirm(package_dir: Path, api, *, apply=False):
     for i, item in enumerate(result["assessments"]):
         key = str(i)
         state = manifest["candidates"].setdefault(key, {"status": "pending"})
+        if state.get("status") == "verified":
+            continue
         doc = item["document"]
         target = api.get_doc(target_doctype, state["document"]) if state.get("document") else target_matches[i]
         document_created = False
@@ -565,24 +640,58 @@ def _confirm(package_dir: Path, api, *, apply=False):
         target = api.get_doc(target_doctype, target_name)
         _verify_document(target, doc, doctype=target_doctype, created=document_created,
                          expected_name=target_name, meta=live["target"])
-        assessment_name = state.get("assessment") or (prepared_id if i == prepared_candidate_index else None)
+        is_prepared_candidate = i == prepared_candidate_index
+        assessment_name = (prepared_id if is_prepared_candidate
+                           else state.get("assessment"))
         source_rows = [{"lookup_source": src.get("lookup_source"), "url": src.get("url")}
                        for src in assessment.get("lookup_sources", []) if src.get("lookup_source")]
         if source_creation_enabled:
             for source in result["assessment_lookup_source"]:
                 actual = created_sources[(source["source_name"], source["url"])]
                 source_rows.append({"lookup_source": actual["name"], "url": source["url"]})
-        expected_parent = dict(item["assessment"])
+        expected_parent = {key: value for key, value in item["assessment"].items()
+                           if key != "crm_assessment_id"}
         expected_parent["document"] = target_name
         if not assessment_name:
-            existing_assessment = _find_existing_assessment(api, doctypes["assessment"], item, target_name, source_rows, refs)
-            if existing_assessment:
-                assessment_name = existing_assessment["name"]
-                state.update({"status": "assessment_created", "assessment": assessment_name})
-                _write_manifest(manifest_path, manifest)
+            recovery = state.get("assessment_recovery")
+            if recovery:
+                _checkpoint(manifest_path, manifest, kind="candidate", index=i,
+                            step="reconciling_assessment_insert")
+                identities = _assessment_identity_matches(
+                    api, doctypes["assessment"], item, target_name, refs)
+                baseline = set(recovery.get("baseline_names", []))
+                accepted = [row for row in identities if row.get("name") not in baseline]
+                if len(accepted) > 1:
+                    raise ValueError(
+                        f"Multiple CRM Assessments appeared after candidate {i + 1} insert was checkpointed: "
+                        f"{sorted(row['name'] for row in accepted)}. Resolve them before retrying."
+                    )
+                if accepted:
+                    assessment_name = accepted[0]["name"]
+                    state.update({"status": "assessment_created", "assessment": assessment_name,
+                                  "assessment_step": "insert_recovered"})
+                    _write_manifest(manifest_path, manifest)
+            else:
+                existing_assessment = _find_existing_assessment(
+                    api, doctypes["assessment"], item, target_name, source_rows, refs)
+                if existing_assessment:
+                    assessment_name = existing_assessment["name"]
+                    state.update({"status": "assessment_created", "assessment": assessment_name,
+                                  "assessment_step": "existing_result_matched"})
+                    _write_manifest(manifest_path, manifest)
+                else:
+                    _checkpoint(manifest_path, manifest, kind="candidate", index=i,
+                                step="assessment_insert_pending")
+                    identities = _assessment_identity_matches(
+                        api, doctypes["assessment"], item, target_name, refs)
+                    state["assessment_recovery"] = {
+                        "baseline_names": sorted(row["name"] for row in identities),
+                    }
+                    state["assessment_step"] = "assessment_insert_pending"
+                    _write_manifest(manifest_path, manifest)
         if assessment_name:
             persisted = api.get_doc(doctypes["assessment"], assessment_name)
-            if i == prepared_candidate_index and prepared_candidate_index is not None and not state.get("assessment"):
+            if is_prepared_candidate:
                 for field in ("document_type", "territory", "assessment_template",
                               "reference_doctype", "reference_document"):
                     if field in refs:
@@ -591,11 +700,23 @@ def _confirm(package_dir: Path, api, *, apply=False):
                         expected_value = item["assessment"].get(field)
                     if persisted.get(field) != expected_value:
                         raise ValueError(f"Prepared CRM Assessment {assessment_name} no longer matches its packaged {field}.")
-                payload = {**expected_parent, **refs, "lookup_sources":source_rows}
-                payload = {key:value for key,value in payload.items()
-                           if key in assessment_fields}
-                api.update(doctypes["assessment"], assessment_name, payload)
+                if persisted.get("document") not in (None, "", target_name):
+                    raise ValueError(f"Prepared CRM Assessment {assessment_name} is linked to a different target document.")
+            else:
+                for field, expected_value in {
+                    "document_type": expected_parent["document_type"],
+                    "document": target_name,
+                    "territory": expected_parent["territory"],
+                    "assessment_template": expected_parent["assessment_template"],
+                    **refs,
+                }.items():
+                    if persisted.get(field) != expected_value:
+                        raise ValueError(f"CRM Assessment {assessment_name} does not match candidate {i + 1} {field}.")
         else:
+            _checkpoint(manifest_path, manifest, kind="candidate", index=i,
+                        step="assessment_insert_pending")
+            state["assessment_step"] = "assessment_insert_pending"
+            _write_manifest(manifest_path, manifest)
             payload = {"doctype": doctypes["assessment"], **expected_parent, **refs}
             payload["lookup_sources"] = source_rows
             payload = {k: v for k, v in payload.items() if k == "doctype" or k in assessment_fields}
@@ -604,7 +725,24 @@ def _confirm(package_dir: Path, api, *, apply=False):
             if not assessment_name:
                 raise RuntimeError("CRM did not return a CRM Assessment name.")
             state.update({"status": "assessment_created", "assessment": assessment_name})
+            state["assessment_step"] = "assessment_inserted"
             _write_manifest(manifest_path, manifest)
+        # Frappe may populate template question rows in the assessment insert
+        # hook and discard submitted child values. Apply the full candidate
+        # payload after insert as well; this is also the retry path after a
+        # failed read-back of a previously created assessment.
+        payload = {**expected_parent, **refs, "lookup_sources":source_rows}
+        payload = {key:value for key,value in payload.items()
+                   if key in assessment_fields}
+        _checkpoint(manifest_path, manifest, kind="candidate", index=i,
+                    step="assessment_update_pending")
+        state["assessment_step"] = "assessment_update_pending"
+        _write_manifest(manifest_path, manifest)
+        api.update(doctypes["assessment"], assessment_name, payload)
+        _checkpoint(manifest_path, manifest, kind="candidate", index=i,
+                    step="assessment_readback_pending")
+        state["assessment_step"] = "assessment_readback_pending"
+        _write_manifest(manifest_path, manifest)
         persisted = api.get_doc(doctypes["assessment"], assessment_name)
         if assessment_name in created_assessments:
             raise ValueError(f"Duplicate CRM Assessment {assessment_name} resolved twice in one run.")
@@ -617,16 +755,19 @@ def _confirm(package_dir: Path, api, *, apply=False):
             raise RuntimeError(f"Assessment read-back question count mismatch for {assessment_name}.")
         for expected, actual in zip(item["assessment"]["assessment_questions"], actual_qs):
             for field in (*CONFIG_FIELDS, *AI_FIELDS):
-                if actual.get(field) != expected.get(field):
+                if not _same_value(field, expected.get(field), actual.get(field)):
                     raise RuntimeError(f"Assessment read-back mismatch for {assessment_name}.{field}.")
         actual_sources = _association_signature(persisted.get("lookup_sources", []))
         expected_sources = _association_signature(source_rows)
         if actual_sources != expected_sources:
             raise RuntimeError(f"Assessment lookup-source associations did not read back for {assessment_name}.")
-        state.update({"status": "verified", "assessment": assessment_name})
+        state.update({"status": "verified", "assessment": assessment_name,
+                      "assessment_step": "verified"})
+        manifest.pop("current_operation", None)
         _write_manifest(manifest_path, manifest)
 
     manifest["status"] = "verified"
+    manifest.pop("current_operation", None)
     _write_manifest(manifest_path, manifest)
     return {"status": "ALREADY_IMPORTED_AND_VERIFIED" if was_completed else "IMPORTED_AND_READ_BACK_VERIFIED",
             "manifest": str(manifest_path),
@@ -643,10 +784,12 @@ def confirm(package_dir: Path, api, *, apply=False):
                 manifest = _load_json(manifest_path)
                 manifest["status"] = "failed"
                 manifest["last_error"] = str(exc)
-                for group in ("candidates", "lookup_sources"):
-                    for row in manifest.get(group, {}).values():
-                        if row.get("status") != "verified":
-                            row["status"] = "failed"
+                operation = manifest.get("current_operation") or {}
+                group = "lookup_sources" if operation.get("kind") == "lookup_source" else "candidates"
+                row = manifest.get(group, {}).get(str(operation.get("index")))
+                if row is not None and row.get("status") != "verified":
+                    row["status"] = "failed"
+                    row["failed_step"] = operation.get("step")
                 _write_manifest(manifest_path, manifest)
             except Exception:
                 pass
