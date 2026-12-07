@@ -69,6 +69,16 @@ class FrappeClient:
         return body
 
     def get_doc(self, doctype: str, name: str):
+        if doctype == "DocType":
+            response = self.request(
+                "POST", "method/frappe.desk.form.load.getdoctype",
+                params={"doctype": name},
+            )
+            docs = response.get("docs", []) if isinstance(response, dict) else []
+            matches = [doc for doc in docs if doc.get("doctype") == "DocType" and doc.get("name") == name]
+            if len(matches) != 1:
+                raise RuntimeError(f"Frappe metadata API did not return exactly one DocType definition for {name}.")
+            return matches[0]
         path = f"document/{quote(doctype, safe='')}/{quote(name, safe='')}"
         return self.request("GET", path)
 

@@ -17,6 +17,17 @@ class FrappeClientTests(unittest.TestCase):
 
     @patch('abm_cli.frappe.shutil.which', return_value='/usr/bin/fr')
     @patch('abm_cli.frappe.subprocess.run')
+    def test_doctype_metadata_uses_desk_metadata_api(self, run, _which):
+        metadata = {"doctype":"DocType", "name":"CRM Organization", "fields":[]}
+        run.return_value = subprocess.CompletedProcess([], 0, json.dumps({"docs":[metadata]}), '')
+        result = FrappeClient({}).get_doc('DocType', 'CRM Organization')
+        self.assertEqual(result, metadata)
+        command = run.call_args.args[0]
+        self.assertEqual(command[2], 'method/frappe.desk.form.load.getdoctype')
+        self.assertIn('doctype=CRM Organization', command)
+
+    @patch('abm_cli.frappe.shutil.which', return_value='/usr/bin/fr')
+    @patch('abm_cli.frappe.subprocess.run')
     def test_list_json_args_use_api_v2_pagination(self, run, _which):
         run.return_value = subprocess.CompletedProcess([], 0, '[{"name":"A"}]', '')
         self.assertEqual(FrappeClient({}).get_list('CRM Organization', fields=['name'], limit=10, start=5), [{'name':'A'}])

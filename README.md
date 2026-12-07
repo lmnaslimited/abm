@@ -95,7 +95,7 @@ The supplied CRM-ASS-00290 result has the `{assessments, assessment_lookup_sourc
 - `confirm` preview and explicit import modes, live metadata checks, duplicate checks, persistent per-candidate import manifest, retry reuse, and read-back verification.
 - Unit coverage for `fr` command construction/parsing, config-row matching, projections, package preservation, and fail-closed collection behavior.
 
-`fr api` GET route patterns verified by the existing CRM foundation are `document/<percent-encoded-doctype>/<percent-encoded-name>` and `document/<percent-encoded-doctype>`, with `fields`, `filters`, `limit`, and `start` passed as `-F` arguments. Prepare method behavior and write endpoints still need verification in the configured container.
+Document reads and writes use `fr api document/<percent-encoded-doctype>[/<percent-encoded-name>]`. DocType metadata uses the Desk metadata method `fr api method/frappe.desk.form.load.getdoctype`, because the integration role is denied direct access to `DocType` documents. List requests pass `fields`, `filters`, `limit`, and `start` as `-F` arguments. The `fr doc get` command is not used by the CLI.
 
 ## Import boundary
 
