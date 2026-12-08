@@ -62,6 +62,8 @@ def collect(result_path: Path, package_dir: Path, out_dir: Path):
             mapped_candidates = prepared_candidate_indices(result, crm_assessment)
             if len(mapped_candidates) > 1:
                 raise ValueError(f"Multiple result candidates claim prepared CRM Assessment {prepared_id}.")
+            if crm_assessment.get("document_type") == "CRM Lead" and len(mapped_candidates) != 1:
+                raise ValueError("Lead results must identify exactly one candidate with the prepared crm_assessment_id.")
             unknown_ids = [result_assessment_id(item) for item in result.get("assessments", [])
                            if result_assessment_id(item) and result_assessment_id(item) != prepared_id]
             if unknown_ids:

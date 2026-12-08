@@ -442,7 +442,6 @@ class ActualResultRegressionTests(unittest.TestCase):
                 return {"name":name}
 
         for target_doctype, identity_field, target_name in (
-            ("CRM Lead", "lead_name", "LEAD-MODE"),
             ("CRM Product", "item_code", "PRODUCT-MODE"),
         ):
             with self.subTest(target_doctype=target_doctype), tempfile.TemporaryDirectory() as temp:
@@ -495,6 +494,128 @@ class ActualResultRegressionTests(unittest.TestCase):
                     self.assertEqual(api.docs[("CRM Assessment", assessment["name"])]["reference_document"], "ORG-MODE")
                 else:
                     self.assertTrue(all(operation[0] == "update" for operation in api.writes))
+
+    def test_lead_discovery_is_limited_and_assessments_keep_organization_reference(self):
+        class LeadCRM:
+            def __init__(self, prepared, organization):
+                self.docs = {
+                    ("CRM Assessment", prepared["name"]): copy.deepcopy(prepared),
+                    ("CRM Organization", organization["name"]): copy.deepcopy(organization),
+                }
+                self.writes = []
+                self.lead_count = 0
+                self.assessment_count = 0
+
+            def get_doc(self, doctype, name):
+                if doctype == "DocType":
+                    definitions = {
+                        "CRM Lead": ["first_name", "last_name", "lead_name", "email", "organization", "job_title", "status"],
+                        "CRM Assessment": ["territory", "document_type", "document", "assessment_template", "assessment_questions", "lookup_sources", "reference_doctype", "reference_document", "prepared_from_template"],
+                        "Assessment Questions": ["assessment_category", "question", "weightage", "close_ended", "mandatory", "additional_lookup_sources", "ai_prompt_instructions", "ai_rating", "ai_evidence_status", "ai_confidence", "ai_supporting_evidence"],
+                        "Assessment Lookup Sources": ["lookup_source", "url"],
+                    }
+                    if name == "CRM Lead":
+                        types = {"status": ("Link", "CRM Lead Status")}
+                        return {"name":name,"autoname":"naming_series:","fields":[
+                            {"fieldname":field,"fieldtype":types.get(field,("Data",None))[0],
+                             "options":types.get(field,(None,None))[1],
+                             "reqd":field in {"first_name","status"}}
+                            for field in definitions[name]]}
+                    options = {"assessment_questions":"Assessment Questions", "lookup_sources":"Assessment Lookup Sources"}
+                    return {"name":name,"fields":[
+                        {"fieldname":field,"fieldtype":"Table" if field in options else "Data",
+                         "options":options.get(field)} for field in definitions[name]]}
+                return copy.deepcopy(self.docs[(doctype,name)])
+
+            def get_list(self, doctype, *, fields=None, filters=None, **kwargs):
+                rows = [doc for (dt,_),doc in self.docs.items() if dt == doctype]
+                for filt in filters or []:
+                    _, field, operator, value = filt
+                    if operator == "=":
+                        rows = [row for row in rows if row.get(field) == value]
+                return [{field:row.get(field) for field in fields or ["name"]} for row in rows]
+
+            def insert(self, doc):
+                self.writes.append(("insert",copy.deepcopy(doc)))
+                if doc["doctype"] == "CRM Lead":
+                    self.lead_count += 1
+                    name = f"CRM-LEAD-NEW-{self.lead_count}"
+                else:
+                    self.assessment_count += 1
+                    name = f"CRM-ASS-LEAD-{self.assessment_count}"
+                record = {k:copy.deepcopy(v) for k,v in doc.items() if k != "doctype"}
+                record["name"] = name
+                self.docs[(doc["doctype"],name)] = record
+                return {"name":name}
+
+            def update(self, doctype, name, doc):
+                self.writes.append(("update",doctype,name,copy.deepcopy(doc)))
+                self.docs[(doctype,name)].update(copy.deepcopy(doc))
+
+        assessment, result, contract, categories = inputs()
+        assessment["document_type"] = "CRM Lead"
+        assessment["document"] = None
+        assessment["reference_doctype"] = "CRM Organization"
+        assessment["reference_document"] = "ORG-LEAD-1"
+        assessment["reference_organization"] = {"name":"ORG-LEAD-1","organization_name":"Example Transformers"}
+        assessment["abm_configuration"].update({"document_type":"CRM Lead","document":None,
+                                                  "disable_document_creation":0,"qualification_limit":2,
+                                                  "qualification_threshold":0,"enable_abm_source_creation":0})
+        contract["document_creation_enabled"] = True
+        contract["source_creation_enabled"] = False
+        contract["assessments"]["items"]["properties"]["document"].update({
+            "doctype":"CRM Lead",
+            "required":["first_name","status","organization"],
+            "fields":[
+                {"fieldname":"first_name","required":True},
+                {"fieldname":"last_name"},
+                {"fieldname":"lead_name"},
+                {"fieldname":"email"},
+                {"fieldname":"organization","required":True},
+                {"fieldname":"job_title"},
+                {"fieldname":"status","required":True,"valid_values":["New","Qualified"]},
+            ],
+        })
+        assessment["result_contract"] = json.dumps(contract)
+        result["assessments"] = result["assessments"][:2]
+        result["assessment_lookup_source"] = []
+        for i,item in enumerate(result["assessments"]):
+            item["document"] = {
+                "first_name": ["Alex","Robin"][i], "last_name":["Example","Sample"][i],
+                "lead_name":["Alex Example","Robin Sample"][i],
+                "email":["alex@example.test","robin@example.test"][i],
+                "organization":"Example Transformers", "job_title":"Engineering Director", "status":"New",
+            }
+            item["assessment"]["document_type"] = "CRM Lead"
+            item["assessment"]["document"] = None
+            item.pop("crm_assessment_id",None)
+        result["assessments"][0]["crm_assessment_id"] = assessment["name"]
+
+        with tempfile.TemporaryDirectory() as temp:
+            package=Path(temp)/"package"; package.mkdir()
+            for filename in ("organization_exclusion.json","assessment_categories.json"):
+                (package/filename).write_bytes((PACKAGE/filename).read_bytes())
+            (package/"crm_assessment.json").write_text(json.dumps(assessment))
+            result_path=Path(temp)/"leads.json"; result_path.write_text(json.dumps(result))
+            report=collect(result_path,package,package/"collected")
+            self.assertEqual(report["prepared_candidate_index"],0)
+            api=LeadCRM(assessment,{"name":"ORG-LEAD-1","organization_name":"Example Transformers"})
+            imported=confirm(package,api,apply=True)
+            self.assertEqual(imported["candidate_count"],2)
+            self.assertEqual(api.lead_count,2)
+            prepared=api.docs[("CRM Assessment",assessment["name"])]
+            self.assertEqual(prepared["document_type"],"CRM Lead")
+            self.assertEqual(prepared["reference_doctype"],"CRM Organization")
+            self.assertEqual(prepared["reference_document"],"ORG-LEAD-1")
+            created_assessment=api.docs[("CRM Assessment","CRM-ASS-LEAD-1")]
+            self.assertEqual(created_assessment["reference_doctype"],"CRM Organization")
+            self.assertEqual(created_assessment["reference_document"],"ORG-LEAD-1")
+
+            too_many=copy.deepcopy(result)
+            too_many["assessments"].append(copy.deepcopy(too_many["assessments"][1]))
+            too_many["assessments"][2]["document"]["email"]="third@example.test"
+            with self.assertRaisesRegex(ValueError,"qualification limit"):
+                validate_result(too_many,contract,assessment,category_values=categories)
 
     def test_product_collect_requires_all_stable_prepared_product_ids_and_ignores_limit(self):
         assessment, result, contract, categories = inputs()

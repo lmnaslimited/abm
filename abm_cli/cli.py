@@ -8,6 +8,14 @@ from .package import build_package, zip_package, safe_id, timestamp_utc
 from .collect import collect
 from .confirm import confirm
 
+
+def _reference_organization(crm, organization):
+    if not organization:
+        return None
+    record = crm.api.get_doc(crm.doctypes["organization"], organization)
+    fields = ("name", "organization_name", "website", "company_description", "territory", "industry")
+    return {field: record.get(field) for field in fields if record.get(field) not in (None, "")}
+
 def build_parser():
     p = argparse.ArgumentParser(prog="abm", description="LMNAs Account-Based Marketing CLI")
     p.add_argument("--config", help="Path to abm.toml")
@@ -78,6 +86,7 @@ def run_prepare(args, cfg, crm):
             products.append({"document": product_name, "assessment_template": template,
                              "configuration": dict(resolved)})
         assessments = []
+        reference_organization = _reference_organization(crm, organization)
         for product_row in products:
             template_cfg = product_row["configuration"]
             template_cfg["enable_abm_source_creation"] = settings.get("enable_abm_source_creation", 0)
@@ -88,6 +97,8 @@ def run_prepare(args, cfg, crm):
             if not created.get("name"):
                 raise RuntimeError(f"CRM did not return a CRM Assessment name for Product {product_row['document']}.")
             parent = crm.api.get_doc(crm.doctypes["crm_assessment"], created["name"])
+            if reference_organization:
+                parent["reference_organization"] = reference_organization
             parent["abm_configuration"] = {
                 key: template_cfg[key] for key in (
                     "document_type", "document", "disable_document_creation",
@@ -98,6 +109,11 @@ def run_prepare(args, cfg, crm):
             assessments.append(parent)
         primary = dict(assessments[0])
         primary["prepared_assessments"] = assessments
+        primary["master_prompt"] = "\n\n".join(
+            f"Product assessment for {item.get('document') or 'the configured CRM Product'} "
+            f"(prepared CRM Assessment {item.get('name')}):\n{item.get('master_prompt') or ''}"
+            for item in assessments
+        )
         exclusions = crm.organization_exclusions()
         categories = []
         seen_categories = set()
@@ -138,6 +154,9 @@ def run_prepare(args, cfg, crm):
     # Re-read the persisted parent so the package reflects the CRM record, not a
     # client-side reconstruction.
     parent = crm.api.get_doc(crm.doctypes["crm_assessment"], assessment_name)
+    reference_organization = _reference_organization(crm, organization)
+    if reference_organization:
+        parent["reference_organization"] = reference_organization
     parent["abm_configuration"] = {
         key: template_cfg[key] for key in (
             "document_type", "document", "disable_document_creation",

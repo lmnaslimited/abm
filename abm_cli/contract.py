@@ -118,7 +118,7 @@ def prepared_candidate_indices(result, crm_assessment):
     for index, item in enumerate(result.get("assessments", [])):
         if result_assessment_id(item) == prepared_id:
             indexes.append(index)
-        elif document_type != "CRM Product" and (item.get("assessment") or {}).get("document") == prepared_id:
+        elif document_type == "CRM Organization" and (item.get("assessment") or {}).get("document") == prepared_id:
             indexes.append(index)
     return indexes
 
@@ -283,6 +283,7 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     conf = crm_assessment.get("abm_configuration") or {}
     document_type = crm_assessment.get("document_type") or conf.get("document_type")
     product_mode = document_type == "CRM Product"
+    lead_mode = document_type == "CRM Lead"
     prepared_assessments = crm_assessment.get("prepared_assessments") or [crm_assessment]
     prepared_by_product = {}
     prepared_by_id = {}
@@ -304,6 +305,11 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     prepared_candidate_ids = set(prepared_candidate_indices(result, crm_assessment))
     if len(prepared_candidate_ids) > 1:
         raise ValueError(f"Multiple result candidates claim prepared CRM Assessment {crm_assessment.get('name')}.")
+    if lead_mode and len(prepared_candidate_ids) != 1:
+        raise ValueError("Lead results must identify exactly one candidate with the prepared crm_assessment_id.")
+    qualification_limit = conf.get("qualification_limit")
+    if lead_mode and qualification_limit not in (None, "", 0, "0") and len(result["assessments"]) > int(qualification_limit):
+        raise ValueError(f"Lead results contain more than the configured qualification limit ({qualification_limit}).")
 
     for ci, item in enumerate(result["assessments"]):
         path = f"assessments[{ci}]"
@@ -356,19 +362,39 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                     if (candidate_name and candidate_name == prior_name) or (candidate_domain and candidate_domain == prior_domain):
                         raise ValueError(f"{path} duplicates another candidate by normalized organization name or website domain.")
                 candidate_identities.append((candidate_name, candidate_domain))
+        if lead_mode:
+            email = str(doc.get("email") or "").strip().casefold()
+            person_name = normalized_legal_name(" ".join(
+                part for part in (doc.get("first_name"), doc.get("last_name")) if part
+            ) or doc.get("lead_name"))
+            organization = str(doc.get("organization") or "").strip().casefold()
+            identity = (email, person_name, organization)
+            if email or person_name:
+                for prior_email, prior_name, prior_org in candidate_identities:
+                    if ((email and email == prior_email)
+                            or (person_name and person_name == prior_name and organization == prior_org)):
+                        raise ValueError(f"{path} duplicates another Lead candidate by email or organization-scoped name.")
+                candidate_identities.append(identity)
         if not product_mode and (not docrequired.issubset(doc) or set(doc) - allowed_doc_fields):
             raise ValueError(f"{path}.document has missing or non-writable {document_schema_type} fields.")
+        for field in doc_schema.get("fields", []):
+            fieldname = field.get("fieldname")
+            values = field.get("valid_values")
+            if fieldname in doc and values and doc[fieldname] not in values:
+                raise ValueError(f"{path}.document.{fieldname} must be one of the configured CRM values: {values}.")
         if any(k in doc for k in ("name", "doctype", "owner", "creation", "modified")):
             raise ValueError(f"{path}.document must not include Frappe identifiers or system fields.")
-        if document_type == "CRM Lead" and candidate_prepared.get("reference_doctype"):
-            org_link_fields = [field["fieldname"] for field in doc_schema.get("fields", [])
-                               if field.get("fieldtype") == "Link"
-                               and field.get("options") == candidate_prepared["reference_doctype"]]
-            if len(org_link_fields) != 1:
-                raise ValueError(f"{path}: result contract must expose exactly one Link to the prepared Organization DocType.")
-            ref_field = org_link_fields[0]
-            if doc.get(ref_field) != candidate_prepared.get("reference_document"):
-                raise ValueError(f"{path}.document.{ref_field} must preserve the prepared Organization reference.")
+        if lead_mode:
+            reference_doctype = candidate_prepared.get("reference_doctype")
+            reference_document = candidate_prepared.get("reference_document")
+            if reference_doctype != "CRM Organization" or not reference_document:
+                raise ValueError(f"{path}: prepared Lead assessment must reference its CRM Organization.")
+            reference_org = crm_assessment.get("reference_organization") or {}
+            expected_organization = reference_org.get("organization_name") or reference_document
+            if doc.get("organization") != expected_organization:
+                raise ValueError(f"{path}.document.organization must equal the prepared Organization reference.")
+            if a.get("document") not in (None, ""):
+                raise ValueError(f"{path}.assessment.document must be empty until the Lead is created.")
         if not isinstance(a["assessment_questions"], list) or len(a["assessment_questions"]) != len(prepared_questions):
             raise ValueError(f"{path} must contain the same question count as the prepared assessment.")
         if not a["assessment_questions"]:

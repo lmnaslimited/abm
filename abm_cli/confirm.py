@@ -72,6 +72,28 @@ def _organization_matches(api, doctype, doc, name_field, website_field):
     return matches
 
 
+def _lead_matches(api, doc):
+    wanted_email = _normalized(doc.get("email"))
+    wanted_name = _normalized(" ".join(
+        str(part) for part in (doc.get("first_name"), doc.get("last_name")) if part
+    ) or doc.get("lead_name"))
+    wanted_org = _normalized(doc.get("organization"))
+    if not wanted_email and not (wanted_name and wanted_org):
+        raise ValueError("Candidate Lead requires an email or a name scoped to an Organization for duplicate detection.")
+    rows = _all_documents(api, "CRM Lead", ["name", "first_name", "last_name", "lead_name", "email", "organization"])
+    matches = []
+    for row in rows:
+        same_email = bool(wanted_email and _normalized(row.get("email")) == wanted_email)
+        row_name = _normalized(" ".join(
+            str(part) for part in (row.get("first_name"), row.get("last_name")) if part
+        ) or row.get("lead_name"))
+        same_person_at_org = bool(wanted_name and wanted_org and row_name == wanted_name
+                                  and _normalized(row.get("organization")) == wanted_org)
+        if same_email or same_person_at_org:
+            matches.append(row)
+    return matches
+
+
 def _single_match(matches, label):
     unique = {row.get("name"): row for row in matches if row.get("name")}
     if len(unique) > 1:
@@ -92,6 +114,8 @@ def _identity_fields(meta):
 def _target_matches(api, doctype, doc, meta):
     if doctype == "CRM Organization":
         return _organization_matches(api, doctype, doc, "organization_name", "website")
+    if doctype == "CRM Lead":
+        return _lead_matches(api, doc)
     identity = [field for field in _identity_fields(meta) if doc.get(field) not in (None, "")]
     if not identity:
         raise ValueError(f"Cannot safely deduplicate {doctype}: no populated unique/autoname fields are present.")
@@ -164,7 +188,7 @@ def _same_question_rows(expected, actual, fields):
 
 
 def _preflight_candidate_identities(result):
-    seen_names, seen_domains = {}, {}
+    seen_names, seen_domains, seen_emails, seen_people = {}, {}, {}, {}
     for index, item in enumerate(result.get("assessments", [])):
         doc = item.get("document") or {}
         name = normalized_legal_name(doc.get("organization_name") or doc.get("company_name")
@@ -176,6 +200,20 @@ def _preflight_candidate_identities(result):
                 raise ValueError(f"Candidate {index + 1} duplicates candidate {seen[identity] + 1} by {label}; refusing import.")
             if identity:
                 seen[identity] = index
+        email = _normalized(doc.get("email"))
+        person_name = _normalized(" ".join(
+            str(part) for part in (doc.get("first_name"), doc.get("last_name")) if part
+        ) or doc.get("lead_name"))
+        organization = _normalized(doc.get("organization"))
+        if email and email in seen_emails:
+            raise ValueError(f"Candidate {index + 1} duplicates candidate {seen_emails[email] + 1} by email; refusing import.")
+        if email:
+            seen_emails[email] = index
+        person_key = (person_name, organization)
+        if person_name and organization and person_key in seen_people:
+            raise ValueError(f"Candidate {index + 1} duplicates candidate {seen_people[person_key] + 1} by organization-scoped Lead name; refusing import.")
+        if person_name and organization:
+            seen_people[person_key] = index
 
 
 def _assessment_identity_matches(api, doctype, item, document_name, references):
@@ -243,6 +281,16 @@ def _verify_document(actual, proposal, *, doctype, created, expected_name=None, 
             same_domain = (bool(canonical_domain(actual.get("website")))
                            and canonical_domain(actual.get("website")) == canonical_domain(proposal.get("website")))
             if same_name or same_domain:
+                return
+        elif doctype == "CRM Lead":
+            same_email = bool(actual.get("email") and proposal.get("email")
+                              and _normalized(actual.get("email")) == _normalized(proposal.get("email")))
+            actual_name = _normalized(" ".join(str(part) for part in
+                (actual.get("first_name"), actual.get("last_name")) if part) or actual.get("lead_name"))
+            proposed_name = _normalized(" ".join(str(part) for part in
+                (proposal.get("first_name"), proposal.get("last_name")) if part) or proposal.get("lead_name"))
+            same_org = _normalized(actual.get("organization")) == _normalized(proposal.get("organization"))
+            if same_email or (actual_name and actual_name == proposed_name and same_org):
                 return
         identity_fields = _identity_fields(meta or {})
         matched = False
@@ -442,18 +490,24 @@ def _confirm(package_dir: Path, api, *, apply=False):
     assessment_fields = _fields(live["assessment"])
     assessment_meta = _fieldmap(live["assessment"])
     prepared_references = {field: assessment.get(field) for field in ("reference_doctype", "reference_document")}
+    lead_reference_value = None
     if target_doctype == "CRM Lead":
-        if not all(prepared_references.values()):
+        if (prepared_references.get("reference_doctype") != "CRM Organization"
+                or not prepared_references.get("reference_document")):
             raise ValueError("Lead assessment requires a prepared Organization reference.")
-        lead_reference_fields = [field.get("fieldname") for field in live["target"].get("fields", [])
-                                 if field.get("fieldtype") == "Link"
-                                 and field.get("options") == prepared_references["reference_doctype"]
-                                 and field.get("fieldname")]
-        if len(lead_reference_fields) != 1:
-            raise ValueError("CRM Lead metadata must expose exactly one Link to the prepared Organization DocType.")
-        reference_field = lead_reference_fields[0]
+        organization = api.get_doc("CRM Organization", prepared_references["reference_document"])
+        organization_field = _fieldmap(live["target"]).get("organization")
+        if not organization_field or organization_field.get("fieldtype") not in {"Data", "Link"}:
+            raise ValueError("CRM Lead metadata must expose an Organization identity field.")
+        if organization_field.get("fieldtype") == "Link":
+            if organization_field.get("options") != "CRM Organization":
+                raise ValueError("CRM Lead organization Link must target CRM Organization.")
+            lead_reference_value = prepared_references["reference_document"]
+        else:
+            lead_reference_value = (organization.get("organization_name")
+                                    or organization.get("name"))
         for index, item in enumerate(result["assessments"]):
-            if item["document"].get(reference_field) != prepared_references["reference_document"]:
+            if item["document"].get("organization") != lead_reference_value:
                 raise ValueError(f"Candidate {index + 1} Lead does not preserve its prepared Organization reference.")
     if target_doctype == "CRM Organization" and live["target"].get("autoname") != "field:organization_name":
         raise ValueError("CRM Organization autoname metadata no longer matches the configured organization_name mapping.")
