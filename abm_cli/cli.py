@@ -9,6 +9,60 @@ from .collect import collect
 from .confirm import confirm
 
 
+_PRODUCT_PACKAGE_CONTEXT = """PRODUCT FOLLOW-UP PACKAGE CONTEXT
+The `reference_organization` object in crm_assessment.json is the available CRM account context for this Product follow-up. Do not claim to have reviewed previous Organization-assessment findings unless those findings are actually included in the package. When detailed prior findings are unavailable, verify facts needed for each Product assessment independently using reliable sources. Distinguish conflicting company facts, check entity and date, and explain which evidence supports the conclusion.
+
+For any header-level lookup source named `Organization Official Website` whose URL is null or empty, use `reference_organization.website` as that supplied source's destination when it contains a usable website. Treat it as already supplied and do not return that website as a new lookup-source proposal. If no usable website is present, do not invent a URL.
+"""
+
+_PRODUCT_QUALIFICATION_INSTRUCTIONS = [
+    "Each prepared Product CRM Assessment has its own abm_configuration, including qualification_threshold, set_0_score_on_unqualified_mandatory_question, and qualification_limit.",
+    "Use each result item's crm_assessment_id to find the matching entry in prepared_assessments when that array is present; for a single-Product package without the array, match it to the root CRM Assessment by name. Apply only that assessment's qualification configuration. Never apply the primary assessment's threshold to every Product.",
+    "Return exactly one result for every prepared Product CRM Assessment, regardless of qualification outcome. qualification_limit must not filter, omit, or reduce the prepared Product assessment rows.",
+    "CRM and Collect remain responsible for applying each prepared assessment's configured qualification logic. Do not calculate scores or omit Product results based on qualification.",
+    "If a supplied header-level source named Organization Official Website has a null URL, use reference_organization.website as its destination when usable; it remains supplied and must not be proposed as new. Do not invent a URL if no usable website is present.",
+]
+
+
+def _product_package_contract(raw_contract):
+    """Remove single-template qualification values from a Product batch contract."""
+    contract = json.loads(raw_contract) if isinstance(raw_contract, str) else dict(raw_contract)
+    output = contract.get("output_contract", contract)
+    items = output["assessments"]["items"]
+    assessment = items["properties"]["assessment"]
+    owners = (items, assessment)
+    obsolete = (
+        "configured qualification threshold:",
+        "configured qualification_limit:",
+        "apply set_0_score_on_unqualified_mandatory_question exactly as configured:",
+    )
+    for owner in owners:
+        instructions = owner.get("instructions", [])
+        if isinstance(instructions, str):
+            instructions = [instructions]
+        instructions = [
+            instruction for instruction in instructions
+            if not any(marker in instruction.casefold() for marker in obsolete)
+            and instruction not in _PRODUCT_QUALIFICATION_INSTRUCTIONS
+        ]
+        instructions.extend(_PRODUCT_QUALIFICATION_INSTRUCTIONS)
+        owner["instructions"] = instructions
+    return json.dumps(contract, ensure_ascii=False)
+
+
+def _product_package_prompt(master_prompt, prepared_assessments):
+    has_null_official_website = any(
+        source.get("lookup_source") == "Organization Official Website"
+        and not source.get("url")
+        for prepared in prepared_assessments
+        for source in (prepared.get("lookup_sources") or [])
+    )
+    context = _PRODUCT_PACKAGE_CONTEXT
+    if not has_null_official_website:
+        context = context.split("\n\nFor any header-level lookup source", 1)[0]
+    return context + "\n\nPRODUCT-SPECIFIC MASTER PROMPTS\n" + (master_prompt or "")
+
+
 def _reference_organization(crm, organization):
     if not organization:
         return None
@@ -109,11 +163,12 @@ def run_prepare(args, cfg, crm):
             assessments.append(parent)
         primary = dict(assessments[0])
         primary["prepared_assessments"] = assessments
-        primary["master_prompt"] = "\n\n".join(
+        primary["master_prompt"] = _product_package_prompt("\n\n".join(
             f"Product assessment for {item.get('document') or 'the configured CRM Product'} "
             f"(prepared CRM Assessment {item.get('name')}):\n{item.get('master_prompt') or ''}"
             for item in assessments
-        )
+        ), assessments)
+        primary["result_contract"] = _product_package_contract(primary["result_contract"])
         exclusions = crm.organization_exclusions()
         categories = []
         seen_categories = set()
@@ -164,6 +219,9 @@ def run_prepare(args, cfg, crm):
             "qualification_limit", "enable_abm_source_creation",
         ) if key in template_cfg
     }
+    if mode == "product":
+        parent["master_prompt"] = _product_package_prompt(parent.get("master_prompt") or "", [parent])
+        parent["result_contract"] = _product_package_contract(parent["result_contract"])
     exclusions = crm.organization_exclusions()
     categories = crm.assessment_categories(parent)
 

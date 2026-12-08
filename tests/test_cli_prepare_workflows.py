@@ -10,6 +10,25 @@ from unittest.mock import Mock
 from abm_cli.cli import build_parser, run_prepare
 
 
+def product_contract():
+    instructions = [
+        "Configured qualification threshold: 80.0.",
+        "Configured qualification_limit: 0.",
+        "Apply set_0_score_on_unqualified_mandatory_question exactly as configured: 0.",
+    ]
+    return json.dumps({
+        "assessments": {"items": {
+            "required": ["assessment", "crm_assessment_id"],
+            "properties": {
+                "assessment": {"instructions": list(instructions)},
+                "crm_assessment_id": {"type": "string"},
+            },
+            "instructions": list(instructions),
+        }},
+        "assessment_lookup_source": {"items": {"fields": []}},
+    })
+
+
 class PrepareWorkflowTests(unittest.TestCase):
     def _run(self, argv):
         parser = build_parser()
@@ -31,7 +50,8 @@ class PrepareWorkflowTests(unittest.TestCase):
         })
         crm.prepare_assessment.return_value = ({'name':'CRM-ASS-TEST'}, {'master_prompt':'p'})
         crm.api.get_doc.return_value = {'name':'CRM-ASS-TEST','doctype':'CRM Assessment',
-                                        'result_contract':'{}','assessment_questions':[], 'lookup_sources':[]}
+                                        'result_contract':product_contract() if args.product else '{}',
+                                        'assessment_questions':[], 'lookup_sources':[]}
         crm.organization_exclusions.return_value = []
         crm.assessment_categories.return_value = []
         run_prepare(args, {'package':{'output_dir':str(args.out)}}, crm)
@@ -101,7 +121,7 @@ class PrepareWorkflowTests(unittest.TestCase):
             parents = {f'CRM-ASS-ITEM-{n}': {'name':f'CRM-ASS-ITEM-{n}','doctype':'CRM Assessment',
                        'document_type':'CRM Product','document':f'ITEM-{n}','reference_doctype':'CRM Organization',
                        'reference_document':'ORG-1','assessment_questions':[],'lookup_sources':[],
-                       'result_contract':'{}'} for n in (1,2)}
+                       'result_contract':product_contract(),'master_prompt':f'Prompt {n}'} for n in (1,2)}
             crm.api.get_doc.side_effect = lambda dt, name: parents.get(name, {'name':name})
             with contextlib.redirect_stdout(io.StringIO()):
                 run_prepare(args, {'package':{'output_dir':str(args.out)}}, crm)
@@ -110,5 +130,17 @@ class PrepareWorkflowTests(unittest.TestCase):
             packaged = json.loads(package_file.read_text())
             self.assertEqual([row['document'] for row in packaged['prepared_assessments']], ['ITEM-1','ITEM-2'])
             self.assertEqual([row['name'] for row in packaged['prepared_assessments']], ['CRM-ASS-ITEM-1','CRM-ASS-ITEM-2'])
+            packaged_contract = json.loads(packaged['result_contract'])
+            item = packaged_contract['assessments']['items']
+            self.assertEqual(set(item['properties']), {'assessment','crm_assessment_id'})
+            all_instructions = item['instructions'] + item['properties']['assessment']['instructions']
+            joined = ' '.join(all_instructions).casefold()
+            self.assertNotIn('configured qualification threshold:', joined)
+            self.assertIn('matching entry in prepared_assessments', joined)
+            self.assertIn('regardless of qualification outcome', joined)
+            self.assertEqual([row['abm_configuration']['qualification_threshold']
+                              for row in packaged['prepared_assessments']], [10,20])
+            self.assertIn('Do not claim to have reviewed previous Organization-assessment findings',
+                          packaged['master_prompt'])
 
 if __name__ == '__main__': unittest.main()

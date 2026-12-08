@@ -191,13 +191,25 @@ def _parse_sources(raw):
 
 def supplied_sources(crm_assessment):
     values = set()
-    for src in crm_assessment.get("lookup_sources", []):
-        values.add((str(src.get("lookup_source") or "").strip().casefold(),
-                    canonical_url(src.get("url"))))
-    for q in crm_assessment.get("assessment_questions", []):
-        for src in _parse_sources(q.get("additional_lookup_sources")):
-            values.add((str(src.get("source_name") or "").strip().casefold(),
-                        canonical_url(src.get("url"))))
+    prepared_assessments = [crm_assessment]
+    prepared_assessments.extend(crm_assessment.get("prepared_assessments") or [])
+    root_reference = crm_assessment.get("reference_organization") or {}
+    for prepared in prepared_assessments:
+        reference = prepared.get("reference_organization") or root_reference
+        website = reference.get("website")
+        for src in prepared.get("lookup_sources", []):
+            source_name = str(src.get("lookup_source") or "").strip().casefold()
+            url = src.get("url")
+            values.add((source_name, canonical_url(url)))
+            # A prepared "Organization Official Website" association can have
+            # no URL. The package's verified reference website is its supplied
+            # destination and must not be proposed as a new source.
+            if not url and website and source_name == "organization official website":
+                values.add((source_name, canonical_url(website)))
+        for q in prepared.get("assessment_questions", []):
+            for src in _parse_sources(q.get("additional_lookup_sources")):
+                values.add((str(src.get("source_name") or "").strip().casefold(),
+                            canonical_url(src.get("url"))))
     return values
 
 
@@ -271,19 +283,21 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     parent_required = _required(output["assessments"]["items"]["properties"]["assessment"])
     qschema = next(f["child_schema"] for f in output["assessments"]["items"]["properties"]["assessment"]["fields"] if f.get("fieldname") == "assessment_questions")
     qfields, qrequired = _fieldnames(qschema), _required(qschema)
-    doc_schema = output["assessments"]["items"]["properties"]["document"]
-    document_schema_type = doc_schema.get("doctype") or crm_assessment.get("document_type") or "document"
-    docfields, docrequired = _fieldnames(doc_schema), _required(doc_schema)
+    conf = crm_assessment.get("abm_configuration") or {}
+    document_type = crm_assessment.get("document_type") or conf.get("document_type")
+    product_mode = document_type == "CRM Product"
+    lead_mode = document_type == "CRM Lead"
+    doc_schema = None if product_mode else output["assessments"]["items"]["properties"]["document"]
+    document_schema_type = (doc_schema.get("doctype") or document_type or "document") if doc_schema else None
+    docfields = _fieldnames(doc_schema) if doc_schema else set()
+    docrequired = _required(doc_schema) if doc_schema else set()
     prepared_questions = crm_assessment.get("assessment_questions") or []
     allowed_doc_fields = set(organization_fields) if organization_fields is not None else docfields
     valid_territories = set(territory_values) if territory_values is not None else {
         crm_assessment.get("territory")
     } - {None, ""}
     candidates_eligible = 0
-    conf = crm_assessment.get("abm_configuration") or {}
-    document_type = crm_assessment.get("document_type") or conf.get("document_type")
-    product_mode = document_type == "CRM Product"
-    lead_mode = document_type == "CRM Lead"
+    questions_validated = 0
     prepared_assessments = crm_assessment.get("prepared_assessments") or [crm_assessment]
     prepared_by_product = {}
     prepared_by_id = {}
@@ -319,11 +333,14 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                 or set(item) - allowed_item_fields):
             shape = "assessment only" if product_mode else "assessment and document"
             raise ValueError(f"{path} must contain exactly {shape}.")
-        candidate_assessment_id = result_assessment_id(item)
+        if product_mode and ("crm_assessment_id" not in item or
+                             (isinstance(item.get("assessment"), dict) and "crm_assessment_id" in item["assessment"])):
+            raise ValueError(f"{path} must route its Product through top-level crm_assessment_id only.")
+        candidate_assessment_id = item.get("crm_assessment_id") if product_mode else result_assessment_id(item)
         if candidate_assessment_id is not None and (not isinstance(candidate_assessment_id, str)
                                                      or not candidate_assessment_id.strip()):
             raise ValueError(f"{path}.crm_assessment_id must be a non-empty CRM Assessment ID.")
-        allowed_parent_fields = parent_fields | {"crm_assessment_id"}
+        allowed_parent_fields = parent_fields if product_mode else parent_fields | {"crm_assessment_id"}
         a = item["assessment"]
         is_prepared_candidate = ci in prepared_candidate_ids
         candidate_prepared = prepared_by_id.get(candidate_assessment_id) if product_mode else crm_assessment
@@ -377,11 +394,12 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                 candidate_identities.append(identity)
         if not product_mode and (not docrequired.issubset(doc) or set(doc) - allowed_doc_fields):
             raise ValueError(f"{path}.document has missing or non-writable {document_schema_type} fields.")
-        for field in doc_schema.get("fields", []):
-            fieldname = field.get("fieldname")
-            values = field.get("valid_values")
-            if fieldname in doc and values and doc[fieldname] not in values:
-                raise ValueError(f"{path}.document.{fieldname} must be one of the configured CRM values: {values}.")
+        if doc_schema:
+            for field in doc_schema.get("fields", []):
+                fieldname = field.get("fieldname")
+                values = field.get("valid_values")
+                if fieldname in doc and values and doc[fieldname] not in values:
+                    raise ValueError(f"{path}.document.{fieldname} must be one of the configured CRM values: {values}.")
         if any(k in doc for k in ("name", "doctype", "owner", "creation", "modified")):
             raise ValueError(f"{path}.document must not include Frappe identifiers or system fields.")
         if lead_mode:
@@ -408,6 +426,7 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                 if not _same(q.get(key), p.get(key)):
                     raise ValueError(f"{qp}.{key} differs from prepared configuration.")
             _validate_evidence(q, p, qp)
+            questions_validated += 1
             weighted_total += round(float(q["ai_rating"] or 0) * float(q["weightage"] or 0), 2)
             mandatory_negative |= bool(q.get("mandatory")) and float(q["ai_rating"] or 0) == 0
         candidate_config = candidate_prepared.get("abm_configuration") or conf
@@ -460,6 +479,7 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
         raise ValueError(f"Result has {candidates_eligible} qualification-eligible candidates; CRM limit is {limit}.")
     return {"candidate_count": len(result["assessments"]),
             "qualification_eligible_count": candidates_eligible,
+            "questions_validated": questions_validated,
             "new_lookup_source_count": len(result["assessment_lookup_source"]),
             "checks_performed": ["collection shape", "prepared assessment identity", "question configuration and order",
                                  "AI field values and evidence format", "Organization writable fields",
