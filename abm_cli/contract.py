@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
@@ -31,6 +32,24 @@ def canonical_url(value):
         host = f"{host}:{port}"
     path = parts.path.rstrip("/") or "/"
     return urlunsplit((parts.scheme.casefold(), host, path, parts.query, ""))
+
+
+def _same_source_base(source_url, candidate_url):
+    """Return whether candidate_url is the canonical URL or a page below it."""
+    source = urlsplit(canonical_url(source_url))
+    candidate = urlsplit(canonical_url(candidate_url))
+    if not source.scheme or not source.netloc or (source.scheme, source.netloc) != (
+        candidate.scheme, candidate.netloc
+    ):
+        return False
+    # A query identifies a specific URL rather than a reusable source base.
+    if source.query:
+        return canonical_url(source_url) == canonical_url(candidate_url)
+    base_path = source.path.rstrip("/") or "/"
+    candidate_path = candidate.path.rstrip("/") or "/"
+    return candidate_path == base_path or (
+        base_path == "/" or candidate_path.startswith(base_path + "/")
+    )
 
 
 _LEGAL_SUFFIXES = {
@@ -191,6 +210,7 @@ def _parse_sources(raw):
 
 def supplied_sources(crm_assessment):
     values = set()
+    source_bases = set()
     prepared_assessments = [crm_assessment]
     prepared_assessments.extend(crm_assessment.get("prepared_assessments") or [])
     root_reference = crm_assessment.get("reference_organization") or {}
@@ -201,16 +221,21 @@ def supplied_sources(crm_assessment):
             source_name = str(src.get("lookup_source") or "").strip().casefold()
             url = src.get("url")
             values.add((source_name, canonical_url(url)))
+            if url:
+                source_bases.add(canonical_url(url))
             # A prepared "Organization Official Website" association can have
             # no URL. The package's verified reference website is its supplied
             # destination and must not be proposed as a new source.
             if not url and website and source_name == "organization official website":
                 values.add((source_name, canonical_url(website)))
+                source_bases.add(canonical_url(website))
         for q in prepared.get("assessment_questions", []):
             for src in _parse_sources(q.get("additional_lookup_sources")):
                 values.add((str(src.get("source_name") or "").strip().casefold(),
                             canonical_url(src.get("url"))))
-    return values
+                if src.get("url"):
+                    source_bases.add(canonical_url(src["url"]))
+    return values, source_bases
 
 
 def _validate_evidence(q, prepared, path):
@@ -233,6 +258,21 @@ def _validate_evidence(q, prepared, path):
         urlsplit(u).scheme not in ("http", "https") or not urlsplit(u).netloc for u in parser.hrefs
     ) or any(text.strip() != href for href, text in parser.links):
         raise ValueError(f"{path}: Sources must link to exact inspected HTTP(S) URLs or explicitly report none located.")
+    category = str(prepared.get("assessment_category") or "").strip().casefold()
+    if q.get("ai_evidence_status") == "Insufficient" and category.startswith("tender -"):
+        source_paragraph = sources_paragraph.casefold()
+        for source in _parse_sources(prepared.get("additional_lookup_sources")):
+            source_name = str(source.get("source_name") or "").strip()
+            if source_name and source_name.casefold() not in source_paragraph:
+                raise ValueError(
+                    f"{path}: Insufficient Tender evidence must account for supplied source {source_name!r}."
+                )
+            source_url = source.get("url")
+            if source_url and not any(_same_source_base(source_url, href) for href in parser.hrefs):
+                raise ValueError(
+                    f"{path}: Insufficient Tender evidence must link an inspected URL for supplied source "
+                    f"{source_name or source_url!r}."
+                )
     expected_question = str(prepared.get("question") or "")
     if expected_question not in parser.paragraphs[0]:
         raise ValueError(f"{path}: first evidence paragraph must contain the exact assessment question.")
@@ -258,11 +298,27 @@ def _validate_evidence(q, prepared, path):
         if "AI rating: Not assigned" not in narrative or "Weighted score: Not scored" not in narrative:
             raise ValueError(f"{path}: Insufficient evidence must say Not assigned and Not scored.")
     else:
-        if "AI rating:" not in narrative or "Weighted score:" not in narrative:
+        rating_match = re.search(r"\bAI rating:\s*([0-9]+(?:\.[0-9]+)?)\b", narrative)
+        weighted_match = re.search(
+            r"\bWeighted score:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)\b",
+            narrative,
+        )
+        if not rating_match or not weighted_match:
             raise ValueError(f"{path}: supported/inferred evidence must show rating and weighted score.")
-        w = float(prepared.get("weightage") or 0)
-        weighted = round(float(rating) * w, 2)
-        if f"AI rating: {rating}" not in narrative or f"Weighted score: {weighted:.2f} / {w:.2f}" not in narrative:
+        weightage = prepared.get("weightage") or 0
+        expected_score = round(float(rating) * float(weightage), 2)
+        try:
+            displayed_rating = Decimal(rating_match.group(1))
+            displayed_score = Decimal(weighted_match.group(1))
+            displayed_maximum = Decimal(weighted_match.group(2))
+            expected_rating = Decimal(str(rating))
+            expected_weightage = Decimal(str(weightage))
+            expected_weighted_score = Decimal(str(expected_score))
+        except InvalidOperation as exc:
+            raise ValueError(f"{path}: evidence rating and weighted score must be numeric.") from exc
+        if (displayed_rating != expected_rating
+                or displayed_score != expected_weighted_score
+                or displayed_maximum != expected_weightage):
             raise ValueError(f"{path}: evidence weighted-score narrative does not match the configured formula.")
 
 
@@ -439,7 +495,7 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     source_schema = output["assessment_lookup_source"]["items"]
     source_fields = _fieldnames(source_schema)
     source_required = _required(source_schema)
-    supplied = supplied_sources(crm_assessment)
+    supplied, supplied_bases = supplied_sources(crm_assessment)
     categories = set(category_values) if category_values is not None else None
     territories = valid_territories
     seen_urls = set()
@@ -457,8 +513,17 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
             raise ValueError(f"{path}.url must be an absolute HTTP(S) URL.")
         sig = (name.strip().casefold(), canonical_url(url))
         url_sig = canonical_url(url)
+        matching_base = next(
+            (base for base in sorted(supplied_bases) if _same_source_base(base, url)),
+            None,
+        )
         if sig in supplied or url_sig in {s[1] for s in supplied} or url_sig in seen_urls:
             raise ValueError(f"{path} duplicates a supplied or proposed lookup source.")
+        if matching_base:
+            raise ValueError(
+                f"{path}.url points to a page beneath supplied canonical source URL {matching_base!r}; "
+                "it cannot be added as a new lookup-source master."
+            )
         seen_urls.add(url_sig)
         for field, child_field, known in (("applicable_territories", "territory", territories),
                                           ("applicable_assessment_categories", "assessment_category", categories)):

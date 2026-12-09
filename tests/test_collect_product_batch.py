@@ -1,4 +1,5 @@
 import copy
+from html import escape
 import json
 import tempfile
 import unittest
@@ -43,6 +44,15 @@ def build_valid_product_result(assessment, contract):
             weightage = float(prepared_question.get("weightage") or 0)
             weighted_score = round(rating * weightage, 2)
             url = "https://example.com/evidence/" + prepared["name"].lower()
+            source_evidence = [f'<a href="{url}">{url}</a>']
+            for source in question_sources(prepared_question):
+                source_url = source.get("url")
+                if source_url:
+                    source_evidence.append(
+                        f'<strong>{escape(source.get("source_name", ""))}</strong>: '
+                        f'checked; no question-specific evidence found at '
+                        f'<a href="{escape(source_url, quote=True)}">{escape(source_url)}</a>'
+                    )
             question.update({
                 "ai_rating": rating,
                 "ai_evidence_status": "Supported",
@@ -53,7 +63,7 @@ def build_valid_product_result(assessment, contract):
                     f'<p><strong>Evidence classification:</strong> Supported | '
                     f'<strong>AI confidence:</strong> High | <strong>AI rating:</strong> {rating} | '
                     f'<strong>Weighted score:</strong> {weighted_score:.2f} / {weightage:.2f}</p>'
-                    f'<p><strong>Sources:</strong> <a href="{url}">{url}</a></p>'
+                    f'<p><strong>Sources:</strong> ' + "; ".join(source_evidence) + "</p>"
                 ),
             })
             parent["assessment_questions"].append(question)
@@ -127,6 +137,24 @@ class ProductBatchCollectTests(unittest.TestCase):
         duplicate_id["assessments"][1]["crm_assessment_id"] = EXPECTED_IDS[0]
         with self.assertRaisesRegex(ValueError, "Multiple result candidates claim prepared CRM Assessment"):
             validate_result(duplicate_id, self.contract, self.assessment, category_values=self.category_values)
+
+    def test_weighted_score_accepts_equivalent_numeric_formatting(self):
+        result = copy.deepcopy(self.result)
+        question = result["assessments"][0]["assessment"]["assessment_questions"][0]
+        weightage = float(question["weightage"])
+        rating = float(question["ai_rating"])
+        score = round(weightage * rating, 2)
+        question["ai_supporting_evidence"] = question["ai_supporting_evidence"].replace(
+            f"{score:.2f} / {weightage:.2f}", f"{score:.2f} / {weightage:g}"
+        )
+        report = validate_result(result, self.contract, self.assessment, category_values=self.category_values)
+        self.assertEqual(report["questions_validated"], 40)
+
+        question["ai_supporting_evidence"] = question["ai_supporting_evidence"].replace(
+            f"{score:.2f} / {weightage:g}", f"{score + 0.01:.2f} / {weightage:g}"
+        )
+        with self.assertRaisesRegex(ValueError, "weighted-score narrative"):
+            validate_result(result, self.contract, self.assessment, category_values=self.category_values)
 
     def test_collect_keeps_every_product_row_when_qualification_limit_is_one(self):
         assessment = copy.deepcopy(self.assessment)
@@ -218,6 +246,48 @@ class ProductBatchCollectTests(unittest.TestCase):
         self.assertIn("Do not claim to have reviewed previous Organization-assessment findings", prompt)
         self.assertIn("do not return that website as a new lookup-source proposal", prompt)
         self.assertIn("do not invent a URL", prompt)
+
+    def test_page_under_supplied_canonical_source_base_is_not_new(self):
+        assessment = copy.deepcopy(self.assessment)
+        assessment["prepared_assessments"][0]["lookup_sources"].append({
+            "lookup_source": "EU Tenders - European Public Procurement Awards and Supplier Records",
+            "url": "https://eutenders.initask.com/",
+        })
+        result = copy.deepcopy(self.result)
+        result["assessment_lookup_source"] = [{
+            "source_name": "EU Tenders - Supplier Award Profiles and Contract Notices",
+            "url": "https://eutenders.initask.com/winner/lemi-trafo-ead-bg",
+        }]
+        with self.assertRaisesRegex(ValueError, "canonical source URL"):
+            validate_result(result, self.contract, assessment, category_values=self.category_values)
+
+    def test_insufficient_tender_evidence_requires_trace_for_supplied_sources(self):
+        prepared = self.assessment["prepared_assessments"][1]
+        prepared_question = prepared["assessment_questions"][0]
+        sources = question_sources(prepared_question)
+        result = copy.deepcopy(self.result)
+        item = result["assessments"][1]
+        question = item["assessment"]["assessment_questions"][0]
+        question.update({"ai_rating": 0.0, "ai_evidence_status": "Insufficient", "ai_confidence": "Low"})
+        source_lines = "; ".join(
+            f'<strong>{escape(source["source_name"])}</strong>: checked; no relevant evidence found at '
+            f'<a href="{escape(source["url"], quote=True)}">{escape(source["url"])}</a>'
+            for source in sources
+        )
+        question["ai_supporting_evidence"] = (
+            f'<p><strong>Assessment question:</strong> {prepared_question["question"]}</p>'
+            "<p><strong>Finding:</strong> No company-specific evidence could be established after source review.</p>"
+            "<p><strong>Evidence classification:</strong> Insufficient | <strong>AI confidence:</strong> Low | "
+            "<strong>AI rating:</strong> Not assigned | <strong>Weighted score:</strong> Not scored</p>"
+            f'<p><strong>Sources:</strong> {source_lines}</p>'
+        )
+        validate_result(result, self.contract, self.assessment, category_values=self.category_values)
+
+        question["ai_supporting_evidence"] = question["ai_supporting_evidence"].replace(
+            escape(sources[0]["source_name"]), "Omitted supplied source"
+        )
+        with self.assertRaisesRegex(ValueError, "must account for supplied source"):
+            validate_result(result, self.contract, self.assessment, category_values=self.category_values)
 
     def test_generated_product_contract_uses_each_prepared_configuration(self):
         rewritten = _product_package_contract(self.assessment["result_contract"])
