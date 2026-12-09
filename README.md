@@ -12,7 +12,7 @@ The CRM-generated `result_contract` remains authoritative. The CLI does not gene
 
 ## Package layout
 
-`prepare` creates a new UTC timestamped run folder on every invocation. Organization and Product preparation retain the CRM Assessment behavior. Lead preparation is read-only: it uses CRM's `prepare_assessment` source resolution and creates a local package without inserting or updating a CRM Assessment. Each run has a `package/` folder and a ZIP beside it:
+`prepare` groups runs by CRM Assessment ID and creates a new UTC timestamped run folder on every invocation. Each run contains the three research artifacts in `package/` and a ZIP beside it:
 
 ```text
 <output>/<assessment-id>/<UTC timestamp>/
@@ -23,7 +23,7 @@ The CRM-generated `result_contract` remains authoritative. The CLI does not gene
 └── <assessment-id>.zip
 ```
 
-Organization and Product packages contain the three JSON artifacts shown above. Lead packages omit `organization_exclusion.json`, since organization exclusions do not apply to people. Lead result contracts do not route a candidate to a prepared CRM Assessment; Confirm creates a new Lead Assessment for each qualified candidate.
+The ZIP contains only the three JSON artifacts.
 
 ## Install
 
@@ -74,7 +74,7 @@ abm confirm --package runs/CRM-ASS-00001/<UTC timestamp> --apply
 
 ## Verified CRM integration notes
 
-ABM Settings selects templates by `document_type` and `document`; the current CRM configuration includes a CRM Lead template row. The Lead package uses the target Organization's CRM territory for category source resolution.
+Earlier read-only checks found ABM Settings configured for one Organization and three Product-specific templates, with no default Lead template. Product templates are selected by `document_type` and `document`. The current container has no configured `fr` site profile, so CRM state and writes cannot be verified from this checkout until the approved profile is restored.
 
 Verified fields include Organization `organization_name` and `website`; `Assessment Category` `category_name`, `description`, `disabled`, `applicable_document_type`, and `applicable_document`; Lookup Source masters `source_name`, `url`, `disabled`, `applicable_territories`, and `applicable_assessment_categories`; and the child `Assessment Lookup Sources` with `lookup_source` and `url`. `Assessment Questions` and the source association tables are embedded child records.
 
@@ -86,7 +86,6 @@ The supplied CRM-ASS-00290 result has the `{assessments, assessment_lookup_sourc
 - Default template resolution from `ABM Settings.assessment_templates`.
 - `--template` override.
 - CRM `prepare_assessment` invocation.
-- Read-only Lead package preparation using CRM-populated header/question sources, the exact target Organization, prior approved Organization assessment when available, and live CRM Lead metadata.
 - Creation and re-read of the run's parent CRM Assessment.
 - Three-file package generation.
 - CRM organization exclusion projection.

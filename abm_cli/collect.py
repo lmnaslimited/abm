@@ -9,25 +9,15 @@ PACKAGE_ARTIFACTS = ("crm_assessment.json", "organization_exclusion.json", "asse
 
 def package_hashes(package_dir: Path):
     package_dir = Path(package_dir)
+    expected = set(PACKAGE_ARTIFACTS)
     present = {path.name for path in package_dir.iterdir() if path.is_file()}
-    assessment_path = package_dir / "crm_assessment.json"
-    if not assessment_path.is_file():
-        raise ValueError("Prepared package is missing crm_assessment.json.")
-    assessment = json.loads(assessment_path.read_text(encoding="utf-8"))
-    config = assessment.get("abm_configuration") or {}
-    lead_package = assessment.get("document_type") == "CRM Lead"
-    package_only_lead = lead_package and bool(int(config.get("lead_package_only") or 0))
-    required = {"crm_assessment.json", "assessment_categories.json"}
-    allowed = (required | {"organization_exclusion.json"}) if lead_package else set(PACKAGE_ARTIFACTS)
-    valid_sets = {frozenset(allowed), frozenset(required)} if lead_package else {frozenset(allowed)}
-    if frozenset(present) not in valid_sets:
-        expected = [sorted(required), sorted(allowed)] if lead_package else sorted(allowed)
-        raise ValueError(f"Prepared package files changed; expected exactly {expected}, found {sorted(present)}.")
+    if present != expected:
+        raise ValueError(f"Prepared package files changed; expected exactly {sorted(expected)}, found {sorted(present)}.")
     unexpected_directories = {path.name for path in package_dir.iterdir() if path.is_dir()} - {"collected"}
     if unexpected_directories:
         raise ValueError(f"Unexpected prepared package directories: {sorted(unexpected_directories)}.")
     hashes = {}
-    for filename in sorted(present):
+    for filename in PACKAGE_ARTIFACTS:
         path = package_dir / filename
         if not path.is_file():
             raise ValueError(f"Prepared package is missing {filename}.")
@@ -70,27 +60,17 @@ def collect(result_path: Path, package_dir: Path, out_dir: Path):
             mapping_type = "prepared_crm_assessment_id"
         else:
             mapped_candidates = prepared_candidate_indices(result, crm_assessment)
-            config = crm_assessment.get("abm_configuration") or {}
-            package_only_lead = (crm_assessment.get("document_type") == "CRM Lead"
-                                 and bool(int(config.get("lead_package_only") or 0)))
-            if package_only_lead:
-                if mapped_candidates:
-                    raise ValueError("Package-only Lead preparation has no existing CRM Assessment to route to.")
-                if any(result_assessment_id(item) for item in result.get("assessments", [])):
-                    raise ValueError("Package-only Lead results must not contain crm_assessment_id values.")
-                mapping_type = "package_only_new_lead_assessments"
-            elif len(mapped_candidates) > 1:
+            if len(mapped_candidates) > 1:
                 raise ValueError(f"Multiple result candidates claim prepared CRM Assessment {prepared_id}.")
-            elif crm_assessment.get("document_type") == "CRM Lead" and len(mapped_candidates) != 1:
+            if crm_assessment.get("document_type") == "CRM Lead" and len(mapped_candidates) != 1:
                 raise ValueError("Lead results must identify exactly one candidate with the prepared crm_assessment_id.")
-            else:
-                unknown_ids = [result_assessment_id(item) for item in result.get("assessments", [])
-                               if result_assessment_id(item) and result_assessment_id(item) != prepared_id]
-                if unknown_ids:
-                    raise ValueError(f"Result contains CRM Assessment IDs not present in this package: {unknown_ids}.")
-                mapping_type = "prepared_assessment_document" if (
-                    mapped_candidates and result_assessment_id(result["assessments"][mapped_candidates[0]]) != prepared_id
-                ) else ("explicit_id" if mapped_candidates else "missing_explicit_id")
+            unknown_ids = [result_assessment_id(item) for item in result.get("assessments", [])
+                           if result_assessment_id(item) and result_assessment_id(item) != prepared_id]
+            if unknown_ids:
+                raise ValueError(f"Result contains CRM Assessment IDs not present in this package: {unknown_ids}.")
+            mapping_type = "prepared_assessment_document" if (
+                mapped_candidates and result_assessment_id(result["assessments"][mapped_candidates[0]]) != prepared_id
+            ) else ("explicit_id" if mapped_candidates else "missing_explicit_id")
     except Exception:
         staged.unlink(missing_ok=True)
         report_path.unlink(missing_ok=True)

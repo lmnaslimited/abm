@@ -78,12 +78,9 @@ class PrepareWorkflowTests(unittest.TestCase):
         crm.api.get_doc.assert_called_once_with('CRM Assessment','CRM-ASS-TEST')
 
     def test_lead_mode_requires_and_uses_existing_organization(self):
-        parser = build_parser()
-        with self.assertRaises(SystemExit):
-            parser.parse_args(['prepare', '--lead'])
-        args = parser.parse_args(['prepare', '--org', 'Org A', '--lead'])
-        self.assertTrue(args.lead)
-        self.assertEqual(args.org, 'Org A')
+        crm, _ = self._run(['--org','Org A','--lead'])
+        crm.api.get_doc.assert_any_call('CRM Organization','Org A')
+        crm.resolve_template.assert_called_with('CRM Lead', None, None)
 
     def test_product_mode_targets_existing_product_and_override(self):
         crm, _ = self._run(['--org','Org A','--product','LENS CPQ','--template','CUSTOM-TPL'])

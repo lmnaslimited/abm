@@ -30,7 +30,7 @@ class CRMService:
 
     def prepare_assessment(self, template: str, territory: str, target_mode: str,
                            organization: str | None = None, product: str | None = None,
-                           template_config: dict | None = None, *, persist: bool = True):
+                           template_config: dict | None = None):
         method = self.cfg.get("prepare_assessment_method", "prepare_assessment")
         prepared = self.api.call(method, assessment_template=template, territory=territory)
         if not isinstance(prepared, dict):
@@ -71,102 +71,9 @@ class CRMService:
             embedded = prepared.get("crm_assessment") or prepared.get("assessment")
             if isinstance(embedded, dict) and embedded.get("doctype") == self.doctypes["crm_assessment"] and embedded.get("name"):
                 created = embedded
-        if created is None and persist:
-            created = self.api.insert(doc)
         if created is None:
-            created = doc
+            created = self.api.insert(doc)
         return created, prepared
-
-    def prior_organization_assessment(self, organization: str, organization_template: str | None):
-        """Return the newest approved/completed assessment for this exact Organization/template."""
-        if not organization_template:
-            return {"status": "absent", "assessment_id": None,
-                    "reason": "ABM Settings has no unique CRM Organization assessment template.",
-                    "considered_assessments": []}
-        doctype = self.doctypes["crm_assessment"]
-        rows = self.api.get_list(
-            doctype,
-            fields=["name", "document_type", "document", "assessment_template",
-                    "workflow_state", "reference_doctype", "reference_document", "modified"],
-            filters=[[doctype, "document_type", "=", self.doctypes["organization"]],
-                     [doctype, "document", "=", organization],
-                     [doctype, "assessment_template", "=", organization_template]],
-            limit=500,
-        )
-        candidates = []
-        accepted = []
-        for row in rows:
-            name = row.get("name")
-            if not name:
-                continue
-            detail = self.api.get_doc(doctype, name)
-            state = str(detail.get("workflow_state") or "").strip()
-            exact = (
-                detail.get("document_type") == self.doctypes["organization"]
-                and detail.get("document") == organization
-                and detail.get("assessment_template") == organization_template
-                and detail.get("reference_document") in (None, "", organization)
-                and detail.get("reference_doctype") in (None, "", self.doctypes["organization"])
-            )
-            candidates.append({"name": name, "workflow_state": state or None,
-                               "assessment_template": detail.get("assessment_template"),
-                               "document_type": detail.get("document_type"),
-                               "document": detail.get("document"), "modified": detail.get("modified")})
-            if exact and state.casefold() in {"approved", "complete", "completed"}:
-                accepted.append(detail)
-        accepted.sort(key=lambda item: str(item.get("modified") or ""), reverse=True)
-        if not accepted:
-            return {"status": "absent", "assessment_id": None,
-                    "reason": "No approved/completed CRM Organization assessment matched the exact Organization and configured template.",
-                    "considered_assessments": candidates}
-        chosen = accepted[0]
-        return {"status": "found", "assessment_id": chosen.get("name"),
-                "workflow_state": chosen.get("workflow_state"),
-                "assessment_template": chosen.get("assessment_template"),
-                "document_type": chosen.get("document_type"), "document": chosen.get("document"),
-                "reference_doctype": chosen.get("reference_doctype"),
-                "reference_document": chosen.get("reference_document"),
-                "assessment": chosen}
-
-    def find_prepared_lead_assessment(self, organization: str, template: str, assessment_id: str | None = None):
-        """Read an existing prepared Lead Assessment without creating or updating it."""
-        doctype = self.doctypes["crm_assessment"]
-        if assessment_id:
-            candidate = self.api.get_doc(doctype, assessment_id)
-            rows = [candidate]
-        else:
-            rows = self.api.get_list(
-                doctype,
-                fields=["name", "document_type", "document", "assessment_template",
-                        "reference_doctype", "reference_document", "territory", "modified"],
-                filters=[[doctype, "document_type", "=", self.doctypes["lead"]],
-                         [doctype, "reference_doctype", "=", self.doctypes["organization"]],
-                         [doctype, "reference_document", "=", organization],
-                         [doctype, "assessment_template", "=", template]],
-                limit=500,
-            )
-        matches = []
-        for row in rows:
-            name = row.get("name")
-            if not name:
-                continue
-            detail = row if row.get("assessment_questions") is not None else self.api.get_doc(doctype, name)
-            if (detail.get("document_type") == self.doctypes["lead"]
-                    and detail.get("assessment_template") == template
-                    and detail.get("reference_doctype") == self.doctypes["organization"]
-                    and detail.get("reference_document") == organization):
-                matches.append(detail)
-            elif assessment_id:
-                raise ValueError(
-                    f"CRM Assessment {assessment_id} does not match CRM Lead template {template} "
-                    f"and reference Organization {organization}."
-                )
-        if len(matches) > 1:
-            raise ValueError(
-                f"Multiple prepared CRM Lead Assessments match Organization {organization} and template {template}: "
-                f"{sorted(row['name'] for row in matches)}. Pass --assessment-id to select one."
-            )
-        return matches[0] if matches else None
 
     def organization_exclusions(self):
         doctype = self.doctypes["organization"]
