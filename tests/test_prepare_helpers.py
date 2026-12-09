@@ -57,6 +57,29 @@ class PrepareHelperTests(unittest.TestCase):
         self.assertIs(created, returned)
         api.insert.assert_not_called()
 
+    def test_prior_organization_assessment_requires_exact_target_template_and_approved_state(self):
+        records = {
+            "AS-AI": {"name":"AS-AI", "document_type":"CRM Organization", "document":"ORG-1",
+                      "assessment_template":"ORG-TPL", "workflow_state":"AI Discovery", "modified":"2026-01-01"},
+            "AS-APPROVED": {"name":"AS-APPROVED", "document_type":"CRM Organization", "document":"ORG-1",
+                            "assessment_template":"ORG-TPL", "workflow_state":"Approved", "modified":"2026-02-01",
+                            "assessment_questions":[{"question":"Capacity", "ai_supporting_evidence":"<p>Finding</p>"}]},
+            "AS-WRONG-TEMPLATE": {"name":"AS-WRONG-TEMPLATE", "document_type":"CRM Organization", "document":"ORG-1",
+                                  "assessment_template":"OTHER", "workflow_state":"Approved"},
+            "AS-WRONG-ORG": {"name":"AS-WRONG-ORG", "document_type":"CRM Organization", "document":"ORG-2",
+                             "assessment_template":"ORG-TPL", "workflow_state":"Approved"},
+        }
+        api = Mock()
+        api.get_list.return_value = [{"name": name} for name in records]
+        api.get_doc.side_effect = lambda doctype, name: records[name]
+        service = CRMService(api, {"doctypes":{"crm_assessment":"CRM Assessment",
+                                              "organization":"CRM Organization"}})
+        result = service.prior_organization_assessment("ORG-1", "ORG-TPL")
+        self.assertEqual(result["assessment_id"], "AS-APPROVED")
+        self.assertEqual(result["assessment"]["assessment_questions"][0]["ai_supporting_evidence"], "<p>Finding</p>")
+        api.get_list.assert_called_once()
+        self.assertIn(["CRM Assessment", "document", "=", "ORG-1"], api.get_list.call_args.kwargs["filters"])
+
     def test_exclusion_projection_and_category_projection(self):
         api = Mock()
         api.get_list.return_value = [{'name':'Org A','organization_name':'Org A','website':'https://a.test','extra':'omit'}]

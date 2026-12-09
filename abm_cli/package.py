@@ -31,7 +31,7 @@ def timestamp_utc():
     """Return a filesystem-safe, sortable UTC timestamp with microsecond precision."""
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
 
-def build_package(out_dir: Path, crm_assessment: dict, exclusions: list, categories: list):
+def build_package(out_dir: Path, crm_assessment: dict, exclusions: list | None, categories: list):
     out_dir.mkdir(parents=True, exist_ok=False)
     # The CRM-generated contract is preserved as supplied; the CLI does not author it.
     assessment = dict(crm_assessment)
@@ -39,7 +39,8 @@ def build_package(out_dir: Path, crm_assessment: dict, exclusions: list, categor
     assessment["assessment_questions"] = assessment.get("assessment_questions") or []
     assessment["lookup_sources"] = assessment.get("lookup_sources") or []
     write_json(out_dir / "crm_assessment.json", assessment)
-    write_json(out_dir / "organization_exclusion.json", {"organizations": exclusions})
+    if exclusions is not None:
+        write_json(out_dir / "organization_exclusion.json", {"organizations": exclusions})
     write_json(out_dir / "assessment_categories.json", {"categories": categories})
     return out_dir
 

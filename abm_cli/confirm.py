@@ -571,14 +571,22 @@ def _confirm(package_dir: Path, api, *, apply=False):
             source_creation_enabled=source_creation_enabled,
         )
     prepared_id = assessment.get("name")
-    prepared_rows = api.get_list("CRM Assessment", fields=["name"],
-                                 filters=[["CRM Assessment", "name", "=", prepared_id]], limit=2)
-    if len(prepared_rows) != 1 or prepared_rows[0].get("name") != prepared_id:
-        raise ValueError(f"Prepared CRM Assessment {prepared_id} is missing or ambiguous in CRM.")
+    package_only_lead = (target_doctype == "CRM Lead"
+                         and bool(int(config.get("lead_package_only") or 0)))
+    if not package_only_lead:
+        prepared_rows = api.get_list("CRM Assessment", fields=["name"],
+                                     filters=[["CRM Assessment", "name", "=", prepared_id]], limit=2)
+        if len(prepared_rows) != 1 or prepared_rows[0].get("name") != prepared_id:
+            raise ValueError(f"Prepared CRM Assessment {prepared_id} is missing or ambiguous in CRM.")
     mapped_prepared = prepared_candidate_indices(result, assessment)
-    if len(mapped_prepared) != 1:
+    if package_only_lead:
+        if mapped_prepared or any(result_assessment_id(item) for item in result["assessments"]):
+            raise ValueError("Package-only Lead results must not route any candidate to a prepared CRM Assessment.")
+        prepared_candidate_index = None
+    elif len(mapped_prepared) != 1:
         raise ValueError("Result must identify exactly one candidate with crm_assessment_id matching the prepared CRM Assessment.")
-    prepared_candidate_index = mapped_prepared[0]
+    else:
+        prepared_candidate_index = mapped_prepared[0]
     plan = []
     if source_creation_enabled:
         for i, source in enumerate(result["assessment_lookup_source"]):

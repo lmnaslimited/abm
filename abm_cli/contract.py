@@ -373,9 +373,12 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     candidate_identities = []
     seen_products = set()
     prepared_candidate_ids = set(prepared_candidate_indices(result, crm_assessment))
+    package_only_lead = lead_mode and bool(int(conf.get("lead_package_only") or 0))
     if len(prepared_candidate_ids) > 1:
         raise ValueError(f"Multiple result candidates claim prepared CRM Assessment {crm_assessment.get('name')}.")
-    if lead_mode and len(prepared_candidate_ids) != 1:
+    if package_only_lead and prepared_candidate_ids:
+        raise ValueError("Package-only Lead results cannot reference a CRM Assessment created during preparation.")
+    if lead_mode and not package_only_lead and len(prepared_candidate_ids) != 1:
         raise ValueError("Lead results must identify exactly one candidate with the prepared crm_assessment_id.")
     qualification_limit = conf.get("qualification_limit")
     if lead_mode and qualification_limit not in (None, "", 0, "0") and len(result["assessments"]) > int(qualification_limit):
@@ -384,7 +387,9 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
     for ci, item in enumerate(result["assessments"]):
         path = f"assessments[{ci}]"
         expected_item_fields = {"assessment", "crm_assessment_id"} if product_mode else {"assessment", "document"}
-        allowed_item_fields = expected_item_fields | ({"crm_assessment_id"} if not product_mode else set())
+        allowed_item_fields = expected_item_fields | (
+            {"crm_assessment_id"} if not product_mode and not package_only_lead else set()
+        )
         if (not isinstance(item, dict) or not expected_item_fields.issubset(item)
                 or set(item) - allowed_item_fields):
             shape = "assessment only" if product_mode else "assessment and document"
@@ -393,6 +398,8 @@ def validate_result(result: dict, contract: dict, crm_assessment: dict | None = 
                              (isinstance(item.get("assessment"), dict) and "crm_assessment_id" in item["assessment"])):
             raise ValueError(f"{path} must route its Product through top-level crm_assessment_id only.")
         candidate_assessment_id = item.get("crm_assessment_id") if product_mode else result_assessment_id(item)
+        if package_only_lead and candidate_assessment_id:
+            raise ValueError(f"{path} must not include crm_assessment_id for a package-only Lead run.")
         if candidate_assessment_id is not None and (not isinstance(candidate_assessment_id, str)
                                                      or not candidate_assessment_id.strip()):
             raise ValueError(f"{path}.crm_assessment_id must be a non-empty CRM Assessment ID.")
